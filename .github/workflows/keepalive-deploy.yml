@@ -1,0 +1,155 @@
+name: Deploy Keepalive Worker
+
+# Supabase 免费项目在「一周内数据库活动不足」时会被自动暂停，暂停后 App 的登录与
+# 云端读写全部失效。这个工作流把 ops/keepalive/ 里的 Worker 部署到 Cloudflare，
+# 由 Cron Trigger 每天打 3 次真实的只读数据库查询。
+#
+# 需要的 secrets：
+#   CLOUDFLARE_KEEPALIVE_API_TOKEN  Cloudflare API Token，权限只需
+#                                   Account · Workers Scripts · Edit
+#                                   （**不要**改 App/后台部署用的 CLOUDFLARE_API_TOKEN，
+#                                     那个只有 Pages 权限）
+#   CLOUDFLARE_ACCOUNT_ID           与 Pages 部署共用
+#   VITE_SUPABASE_URL               生产库 URL（以 secret 形式注入 Worker）
+#   VITE_SUPABASE_ANON_KEY          生产库 anon key（公开密钥，但仍不落仓库/日志）
+#
+# 缺凭据时**直接红**，不再「警告 + 跳过」：这个工作流的存在意义就是部署保活，
+# 绿了却没部署会让人误以为保活已生效（评审 M1）。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ops/keepalive/**'
+      - '.github/workflows/keepalive-deploy.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 与其它发布类工作流一致：测试不过就不部署
+  test:
+    name: 发布前门禁
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      WORKER_NAME: dialysis-keepalive
+      WRANGLER: wrangler@4.169.0
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: 检查凭据（缺失即失败，不许静默跳过）
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_KEEPALIVE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SUPA_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPA_ANON: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "$CF_TOKEN" ] || missing="$missing CLOUDFLARE_KEEPALIVE_API_TOKEN"
+          [ -n "$CF_ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          [ -n "$SUPA_URL" ] || missing="$missing VITE_SUPABASE_URL"
+          [ -n "$SUPA_ANON" ] || missing="$missing VITE_SUPABASE_ANON_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 secret：$missing —— 保活 Worker 无法部署（当前等于没有保活）"
+            echo "        配置后到 Actions 页面手动 Run workflow 并确认本工作流为绿"
+            exit 1
+          fi
+          echo "✅ 四个 secret 都在"
+
+      - name: 部署 Worker 并写入 secret
+        working-directory: ops/keepalive
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_KEEPALIVE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          # ① 先创建/更新脚本与 cron（此时还没有变量绑定）
+          npx --yes "$WRANGLER" deploy --config wrangler.toml 2>&1 | tee /tmp/wrangler-deploy.log
+          # ② 值只走 stdin：wrangler 不回显、不写进工作区文件，重复执行也幂等
+          #    （⚠️ 不要用 --var 或往 wrangler.toml 追加 [vars]：wrangler 会把变量值
+          #      截断后打进日志，公开仓库的 Actions 日志人人可看；且重复追加会让 TOML 报错）
+          printf '%s\n' "$SUPABASE_URL" | npx --yes "$WRANGLER" secret put SUPABASE_URL --config wrangler.toml
+          printf '%s\n' "$SUPABASE_ANON_KEY" | npx --yes "$WRANGLER" secret put SUPABASE_ANON_KEY --config wrangler.toml
+          # ③ 再部署一次：保证 cron 与 secret 绑定在同一份部署上
+          npx --yes "$WRANGLER" deploy --config wrangler.toml 2>&1 | tee /tmp/wrangler-deploy.log
+
+      - name: 验证 cron 与 /ping（真的打到库了吗）
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_KEEPALIVE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          api="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}"
+          auth="Authorization: Bearer ${CF_TOKEN}"
+
+          # ① cron：以 wrangler.toml 为唯一事实来源。
+          #    解析走 ops/keepalive/scripts/crons.mjs（有用例），不再用只认单一形态的单行 sed ——
+          #    多 cron / 空格 / 注释 / BOM 都会让 sed 版本假红（评审 M2）。
+          crons=$(node ops/keepalive/scripts/crons.mjs ops/keepalive/wrangler.toml)
+
+          schedules=$(curl -sS -H "$auth" "${api}/workers/scripts/${WORKER_NAME}/schedules")
+          if ! printf '%s' "$schedules" | grep -q '"success":true'; then
+            echo "::error::读不到 cron 列表（token 权限不足或接口变动）：$(printf '%s' "$schedules" | head -c 300)"
+            exit 1
+          fi
+          if [ -z "$crons" ]; then
+            # crons = [] 是「停用」的合法写法：这时 Cloudflare 侧必须没有 cron
+            if printf '%s' "$schedules" | grep -q '"cron"'; then
+              echo "::error::wrangler.toml 的 crons 是空数组（意图停用），但 Cloudflare 侧仍有 cron：$(printf '%s' "$schedules" | head -c 300)"
+              exit 1
+            fi
+            echo "✅ 已按配置停用（Cloudflare 侧没有 cron）"
+          else
+            while IFS= read -r c; do
+              [ -n "$c" ] || continue
+              if ! printf '%s' "$schedules" | grep -qF "$c"; then
+                echo "::error::cron 未注册：${c}（Cloudflare 返回：$(printf '%s' "$schedules" | head -c 300)）"
+                exit 1
+              fi
+              echo "✅ cron 已注册：${c}"
+            done <<< "$crons"
+          fi
+
+          # ② /ping：Worker 自己会返回每个目标的状态码与内容校验结果
+          url=$(grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' /tmp/wrangler-deploy.log | head -1 || true)
+          if [ -z "$url" ]; then
+            subdomain=$(curl -sS -H "$auth" "${api}/workers/subdomain" \
+              | sed -n 's/.*"subdomain":"\([^"]*\)".*/\1/p' || true)
+            if [ -n "$subdomain" ]; then url="https://${WORKER_NAME}.${subdomain}.workers.dev"; fi
+          fi
+          if [ -z "$url" ]; then
+            echo "::error::拿不到 Worker 的 workers.dev 地址（deploy 日志里没有，账户子域接口也读不到）"
+            echo "        请到 Cloudflare 面板确认 Worker 已创建，然后手动 Run workflow"
+            exit 1
+          fi
+
+          tmp=$(mktemp)
+          code=$(curl -sS -m 120 -o "$tmp" -w '%{http_code}' "${url}/ping" || echo 000)
+          echo "GET ${url}/ping → HTTP ${code}"
+          head -c 900 "$tmp"
+          echo
+          if [ "$code" != "200" ]; then
+            echo "::error::/ping 返回 ${code}（期望 200），保活链路没打通"
+            exit 1
+          fi
+          #    用 `^{"ok":true` 而不是裸 `"ok":true`：目标级字段里也有 ok:true，
+          #    子串匹配会被 {ok:false, targets:[{ok:true}]} 这种毒丸骗过去（评审 #2）
+          if ! grep -q '^{"ok":true' "$tmp"; then
+            echo "::error::/ping 顶层不是 ok:true（某些目标没打到库）"
+            exit 1
+          fi
+          echo "✅ /ping 正常：三个只读查询都打到了生产库"

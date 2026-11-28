@@ -95,7 +95,7 @@ describe('CI 门禁 · 调用方都真的被挡住', () => {
     expect(doc.jobs.test.uses).toBe('./.github/workflows/test.yml')
   })
 
-  it.each(['deploy.yml', 'deploy-admin.yml', 'build-apk.yml'])(
+  it.each(['deploy.yml', 'deploy-admin.yml', 'build-apk.yml', 'keepalive-deploy.yml'])(
     '%s 先跑测试门禁，发布 job 依赖它（needs: test）',
     (file) => {
       const doc = loadWorkflow(file)
@@ -115,7 +115,13 @@ describe('CI 门禁 · 调用方都真的被挡住', () => {
   )
 
   it('发布类工作流都把仓库 secrets 传给门禁（构建 job 需要 VITE_SUPABASE_*）', () => {
-    for (const file of ['ci.yml', 'deploy.yml', 'deploy-admin.yml', 'build-apk.yml']) {
+    for (const file of [
+      'ci.yml',
+      'deploy.yml',
+      'deploy-admin.yml',
+      'build-apk.yml',
+      'keepalive-deploy.yml',
+    ]) {
       const doc = loadWorkflow(file)
       expect(doc.jobs.test.secrets, `${file} 的 test job 没有 secrets: inherit`).toBe('inherit')
     }
@@ -129,6 +135,20 @@ describe('CI 门禁 · 调用方都真的被挡住', () => {
    * 于是 `set -euo pipefail` 也拦不住 —— release 建好了、APK 资产没上去、**step 却是 success**，
    * 而手机直链 404。真踩过：Build APK #24 显示成功，releases 列表却是空的。
    */
+  /**
+   * 保活 Worker 的 `/ping` 断言不能用裸子串：
+   * 响应里同时有**目标级**的 `"ok":true`，`{ok:false, targets:[{ok:true}]}` 这种毒丸
+   * 会骗过 `grep '"ok":true'`，让「有目标失败」也显示成正常。
+   */
+  it('keepalive 自检锚定顶层 ok，且不再退回裸子串匹配 / 单行 sed 解析 cron', () => {
+    const src = readFileSync(join(WF_DIR, 'keepalive-deploy.yml'), 'utf8')
+    expect(src).toContain('grep -q \'^{"ok":true\'')
+    expect(src, '又退回裸子串匹配了：目标级 ok:true 会让失败也变绿').not.toMatch(
+      /grep -q '"ok":true'/,
+    )
+    expect(src, 'cron 解析又退回脆弱的单行 sed 了').not.toMatch(/sed -n 's\/\^crons/)
+  })
+
   it('build-apk 上传 APK 后必须校验资产（否则上传失败也显示 success，直链 404）', () => {
     const src = readFileSync(join(WF_DIR, 'build-apk.yml'), 'utf8')
 

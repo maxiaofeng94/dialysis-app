@@ -28,6 +28,9 @@ supabase/.branches
 
 # Cloudflare Wrangler 本地缓存
 .wrangler
+# wrangler 的本地变量文件（可能含密钥，绝不入库）
+.dev.vars
+.dev.vars.*
 
 # Editor directories and files
 .vscode/*

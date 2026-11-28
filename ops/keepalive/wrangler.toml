@@ -1,0 +1,24 @@
+# Supabase 保活 Worker 的部署配置
+#
+# 部署方式：.github/workflows/keepalive-deploy.yml（推送 ops/keepalive/** 或手动触发）
+#
+# ⚠️ 不要把 [vars] 写进这个文件：
+#    SUPABASE_URL / SUPABASE_ANON_KEY 由 CI 用 `wrangler secret put` 从 stdin 写入
+#    （值不进仓库、不进日志、重复执行幂等）。
+#    本地直接 `wrangler deploy` 会缺这两个绑定，`/ping` 返回 500 —— 属预期行为。
+
+name = "dialysis-keepalive"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# 每天 3 次（UTC）：01:07 / 09:07 / 17:07
+# 换算成北京时间（UTC+8）：09:07 / 17:07 / 次日 01:07
+# 刻意避开整点：整点是 Cloudflare Cron 的调度高峰，容易延迟。
+# 停用时不要只删这一节 —— 那样已部署的 cron 会被「保持原样」，要写成 crons = []
+[triggers]
+crons = ["7 1,9,17 * * *"]
+
+# 让每次 cron 的 console.log / console.error 落盘，否则只有 `wrangler tail` 实时挂住时
+# 才看得到，查不了「昨天那轮成功了吗」。额度与保留天数按 Cloudflare 当前定价为准。
+[observability]
+enabled = true
