@@ -13,6 +13,7 @@ import { todayStr, parseNum, fmt, formatTime, combineDateTime, dateStr, formatDa
 import { getEffectiveDryWeight, calcWeights, resolveEffectiveConfig, snapshotConfigInto } from '../utils/calc'
 import { assessBp, assessGlucose } from '../utils/assess'
 import { uuid } from '../utils/id'
+import { withTimeout } from '../utils/timeout'
 import type { DialysisSession, Patient, DryWeight, BloodPressure, BloodGlucose, BloodFlow, AdverseReaction } from '../types'
 
 /**
@@ -101,6 +102,35 @@ let lastRangeTip: string | null = null
 /** 不良反应整表替换在途（见 persistReactions：并发会互相覆盖，界面还会显示成已保存） */
 let savingReactions = false
 
+/**
+ * 页面已卸载：队列里还没执行的任务不得再写库。
+ * 离开详情页后，若一个更早的保存请求才返回，它不该再改页面状态、也不该排下一次保存。
+ */
+let unmounted = false
+/**
+ * 整行写**串行队列**（本轮修复「单人也被判成多人冲突」的核心，见 enqueueSessionWrite）。
+ *
+ * 详情页有三个整行写入口：400ms 防抖的 `persistSession`、标记完成/改为进行中的
+ * `persistStatus`、中止的 `confirmAbort`。乐观锁版本号 `knownUpdatedAtIso` 只在写成功后
+ * 才推进，所以两个请求同时在飞时带的是**同一个旧版本号**：后到数据库的那个必然命中 0 行，
+ * 被云端判成 `ConflictError` —— 只有自己一个人用也会弹「这条记录已被其他人修改」。
+ * 排队后每个任务轮到执行时才读版本号，天然用上前一次返回的新版本。
+ */
+let sessionWriteTail: Promise<unknown> = Promise.resolve()
+/**
+ * 写队列代次：`load({ fresh: true })`（冲突后重新加载）与卸载时 +1。
+ * 排队中的旧任务随即作废 —— 用户已经选择放弃本页改动，不能让它们再把旧内容写回云端。
+ */
+let sessionWriteEpoch = 0
+/** 正在展示「重新加载 / 覆盖保存」的冲突框：并发的普通保存先等它处理完，避免弹多个框 */
+let conflictResolution: Promise<void> | null = null
+
+/** 一次整行写失败的原因（决定弹什么提示、要不要让用户选） */
+type SaveFailure = 'conflict' | 'notfound' | 'permission' | 'failed' | 'invalid'
+type SaveResult =
+  | { ok: true; skipped?: boolean }
+  | { ok: false; failure: SaveFailure; latest?: DialysisSession }
+
 /** 首次加载（本机还没有缓存）时的骨架占位 */
 const loading = ref(true)
 /** 加载失败（不处理的话会永远停在骨架上，用户干等） */
@@ -118,6 +148,9 @@ onMounted(async () => {
 })
 
 async function load(opts: { fresh?: boolean } = {}) {
+  // 重新加载会整体替换页面状态（含冲突后用户选「重新加载」）：作废排队中的旧写入，
+  // 避免它们过一会儿又把用户已经放弃的内容写回云端。
+  sessionWriteEpoch += 1
   try {
     const pid = currentPatientId.value
     // 并行拉取，避免 7 次网络往返串行叠加
@@ -315,10 +348,119 @@ function formRangeTip(): string | null {
   return null
 }
 
+/** 表单里的字段同步进记录对象（乐观锁是整行覆盖：漏同步就会丢字段） */
+function syncFormInto(s: DialysisSession) {
+  s.date = form.date || todayStr()
+  s.operator = form.operator.trim() || null
+  s.notes = form.notes.trim() || null
+  s.preWeightMeasured = parseNum(form.preWeight)
+  s.postWeightMeasured = parseNum(form.postWeight)
+  s.doctorUf = parseNum(form.doctorUf)
+}
+
+/** 记录里「会写给云端」的字段快照：用来识别「请求超时但服务端其实已经落库」 */
+function writtenContent(s: DialysisSession): string {
+  return JSON.stringify([
+    s.date,
+    s.preWeightMeasured,
+    s.postWeightMeasured,
+    s.doctorUf,
+    s.notes,
+    s.status,
+    s.abortedAt,
+    s.abortTags,
+    s.abortReason,
+    s.wheelchairWeightUsed,
+    s.rinseBackVolumeUsed,
+  ])
+}
+
+/** 排一次自动保存（连续改动会合并；页面卸载/未加载完不排） */
+function schedulePersist(delay = 400) {
+  if (unmounted || !loaded) return
+  if (timer) clearTimeout(timer)
+  timer = setTimeout(() => {
+    timer = null
+    void persistSession()
+  }, delay)
+}
+
+/**
+ * 详情页所有整行写的**唯一入口**：严格按入队顺序串行执行。
+ * 前一个任务失败不影响后续任务（`then(task, task)`）。
+ */
+function enqueueSessionWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = sessionWriteTail.then(task, task)
+  sessionWriteTail = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+/**
+ * 网络类失败的**结果确认**：15 秒超时 / 连接中断时，请求可能已经到达服务端并落库
+ * （PATCH 不重试，客户端只看得到「失败」）。此时本地版本号还停在旧值，下一次保存会带着
+ * 过期版本号撞 0 行 —— 变成「莫名其妙被其他人修改」。
+ *
+ * 只有同时满足两个条件才敢认定为「上次写其实成功了」：
+ * ① 云端版本确实前进（排除请求根本没到）；
+ * ② 云端内容与本次提交的字段完全一致（排除别人改成了别的内容）。
+ */
+async function adoptRemoteWriteIfMine(expected: string | null, sentSnapshot: string): Promise<boolean> {
+  if (!expected) return false
+  let latest: DialysisSession | undefined
+  try {
+    // 封顶 5 秒：确认本身不该把「保存失败」的等待再拖长一个完整超时
+    latest = await withTimeout(repository.getSession(sessionId, { fresh: true }), 5000, undefined)
+  } catch (err) {
+    console.error(err)
+    return false
+  }
+  const s = session.value
+  if (!latest || !s) return false
+  if (!latest.updatedAtIso || latest.updatedAtIso === expected) return false
+  if (writtenContent(latest) !== writtenContent(s)) return false
+  s.updatedAtIso = latest.updatedAtIso
+  s.updatedAt = latest.updatedAt
+  knownUpdatedAtIso = latest.updatedAtIso
+  knownUpdatedAt = latest.updatedAt
+  knownSnapshot = sentSnapshot
+  if (stateSnapshot() !== knownSnapshot) schedulePersist()
+  return true
+}
+
+/** 所有整行写的统一收口：带版本 → 成功回写版本/快照 → 失败分类（含结果未知的自愈） */
+async function saveRow(override: boolean, sentSnapshot: string, opts: { reschedule?: boolean } = {}): Promise<SaveResult> {
+  const s = session.value
+  if (!s) return { ok: true, skipped: true }
+  const expected = override ? null : knownUpdatedAtIso
+  s.updatedAt = Date.now()
+  try {
+    const iso = await repository.saveSession(s, expected)
+    if (iso) s.updatedAtIso = iso
+    knownUpdatedAtIso = iso ?? knownUpdatedAtIso
+    knownUpdatedAt = s.updatedAt
+    // ⚠️ 只把「这次真正写出去的那份表单」标成已保存（sentSnapshot），
+    // 不能拿 await 之后的当前表单来标：否则保存期间用户又输入的内容会被误认为已保存，
+    // 下一次防抖保存直接短路 —— 静默丢数据。
+    knownSnapshot = sentSnapshot
+    if (opts.reschedule !== false && stateSnapshot() !== knownSnapshot) schedulePersist()
+    return { ok: true }
+  } catch (err) {
+    console.error(err)
+    if (isConflictError(err)) return { ok: false, failure: 'conflict' }
+    if (isNotFoundError(err)) return { ok: false, failure: 'notfound' }
+    if (isPermissionError(err)) return { ok: false, failure: 'permission' }
+    // 网络类失败：先读回确认是不是「其实已经写进去了」
+    if (await adoptRemoteWriteIfMine(expected, sentSnapshot)) return { ok: true }
+    return { ok: false, failure: 'failed' }
+  }
+}
+
 watch(form, () => {
   if (!loaded) return
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(persistSession, 400) // 裸调用：persistSession 内部自带 try/catch
+  schedulePersist()
 })
 
 // 后台缓存刷新写回新数据后会自增 cacheVersion，未改动过页面时把远端新值合并进来（H2 的加强部分）
@@ -377,7 +519,9 @@ async function mergeRemoteIfUntouched() {
  * 保存表单到当前记录
  * - 被 setTimeout 裸调用，内部必须自己兜住异常（H1），否则失败 = unhandled rejection + 静默丢数据；
  * - 用户没改动过就直接返回（H2），不做无谓的整行回写；
- * - 带**乐观锁版本号**：多人同时编辑时不会静默覆盖对方的改动。
+ * - 带**乐观锁版本号**：多人同时编辑时不会静默覆盖对方的改动；
+ * - **串行执行**：与标记完成 / 中止共用 `enqueueSessionWrite`，版本号在任务真正执行时才读，
+ *   不会出现「两个请求带同一个旧版本号、后到的被云端判成冲突」。
  *
  * `force` = true 时忽略「没改动过」的短路（用户已经选了「覆盖保存」，要用最新版本重试一次）。
  * `override` = true 时不带版本条件写入 —— 用户已明确选择「用我的内容盖掉对方的」。
@@ -390,89 +534,119 @@ async function mergeRemoteIfUntouched() {
 async function persistSession(opts: { force?: boolean; override?: boolean; forLeave?: boolean } = {}): Promise<boolean> {
   if (!session.value || !loaded) return true
   if (!opts.force && stateSnapshot() === knownSnapshot) return true
-  const rangeTip = formRangeTip()
-  if (rangeTip) {
-    // 越界不写库；同一句提示只弹一次，别让每次防抖保存都骚扰用户。
-    // ⚠️ 但「离开页面」时**必须每次都提示**：否则第二次点返回会被直接拦下、一个提示都没有，
-    // 用户只会觉得 App 卡死了（数据确实没保存，但"点了没反应"本身是缺陷）。
-    if (opts.forLeave || rangeTip !== lastRangeTip) {
-      lastRangeTip = rangeTip
-      showToast(`${rangeTip}（未保存）`)
-    }
-    return false
+  // 用户正在「重新加载 / 覆盖保存」的冲突框里：普通保存先等它处理完再继续。
+  // 覆盖保存自己走 override，不能等它（否则会等自己 → 死锁）。
+  if (!opts.override && conflictResolution) {
+    await conflictResolution
+    if (!session.value) return true
+    if (!opts.force && stateSnapshot() === knownSnapshot) return true
   }
-  lastRangeTip = null
-  const s = session.value
-  try {
-    s.date = form.date || todayStr()
-    s.operator = form.operator.trim() || null
-    s.notes = form.notes.trim() || null
-    s.preWeightMeasured = parseNum(form.preWeight)
-    s.postWeightMeasured = parseNum(form.postWeight)
-    s.doctorUf = parseNum(form.doctorUf)
-    s.updatedAt = Date.now()
+  const epoch = sessionWriteEpoch
+  const result = await enqueueSessionWrite(async (): Promise<SaveResult> => {
+    if (epoch !== sessionWriteEpoch || unmounted || !loaded) return { ok: true, skipped: true }
+    // 排队期间前一个保存可能已经把当前内容写完了：别再发一次
+    if (!opts.force && stateSnapshot() === knownSnapshot) return { ok: true, skipped: true }
+    const rangeTip = formRangeTip()
+    if (rangeTip) {
+      // 越界不写库；同一句提示只弹一次，别让每次防抖保存都骚扰用户。
+      // ⚠️ 但「离开页面」时**必须每次都提示**：否则第二次点返回会被直接拦下、一个提示都没有，
+      // 用户只会觉得 App 卡死了（数据确实没保存，但"点了没反应"本身是缺陷）。
+      if (opts.forLeave || rangeTip !== lastRangeTip) {
+        lastRangeTip = rangeTip
+        showToast(`${rangeTip}（未保存）`)
+      }
+      return { ok: false, failure: 'invalid' }
+    }
+    lastRangeTip = null
+    const s = session.value
+    if (!s) return { ok: true, skipped: true }
+    // 执行时才把最新表单同步进记录：排队等待期间用户完全可能又改了输入
+    syncFormInto(s)
+    const sentSnapshot = stateSnapshot()
     // override：用户已经明确选了「覆盖保存」，这次就**不带版本条件**写入。
     // ⚠️ 别想着「先取回最新版本号再带条件写」——`getSession` 是缓存优先的，
     // 拿回来的往往还是旧版本，于是又冲突一次、再弹一次窗，用户点了覆盖却什么也没写进去
     // （实测踩到：界面显示 62.5，库里还是 62）。
-    const iso = await repository.saveSession(s, opts.override ? null : knownUpdatedAtIso)
-    // 保存成功后版本号必须跟着更新，否则下一次自动保存（400ms 防抖）会拿旧版本去比，
-    // 变成「自己跟自己冲突」，用户会莫名其妙被问「记录已被他人修改」
-    if (iso) s.updatedAtIso = iso
-    markStateKnown()
+    return saveRow(opts.override === true, sentSnapshot, { reschedule: !opts.forLeave })
+  })
+  if (result.ok) return true
+  if (result.failure === 'invalid') return false
+  if (result.failure === 'conflict') {
+    // 正在离开页面：不能弹选择框（组件马上卸载，用户选什么都无效），让路由钩子拦住离开
+    if (opts.forLeave) return false
+    await resolveSaveConflict()
     return true
-  } catch (err) {
-    console.error(err)
-    if (isConflictError(err)) {
-      // 正在离开页面：不能弹选择框（组件马上卸载，用户选什么都无效），让路由钩子拦住离开
-      if (opts.forLeave) return false
-      await resolveSaveConflict()
-      return true
-    }
-    if (isNotFoundError(err)) {
-      showToast('这条记录已被删除')
-      router.replace('/')
-      return true
-    }
-    // 没有写权限（被 RLS 拦）：与「冲突」必须区分开 —— 弹「覆盖保存」也没用，
-    // 点了照样被拒，只会让用户以为自己填的东西「快存上了」而白填一遍。
-    // ⚠️ 这里返回 **true（允许离开）**：权限问题是**永久性**的，重试多少次都不会成功，
-    // 拦住离开只会把用户**卡死在详情页**（每次点返回都被弹回来）。提示一句就放行。
-    if (isPermissionError(err)) {
-      showToast('你没有修改这条记录的权限，请联系创建者')
-      return true
-    }
-    showToast('保存失败，请检查网络后重试')
-    return false
   }
+  if (result.failure === 'notfound') {
+    showToast('这条记录已被删除')
+    router.replace('/')
+    return true
+  }
+  // 没有写权限（被 RLS 拦）：与「冲突」必须区分开 —— 弹「覆盖保存」也没用，
+  // 点了照样被拒，只会让用户以为自己填的东西「快存上了」而白填一遍。
+  // ⚠️ 这里返回 **true（允许离开）**：权限问题是**永久性**的，重试多少次都不会成功，
+  // 拦住离开只会把用户**卡死在详情页**（每次点返回都被弹回来）。提示一句就放行。
+  if (result.failure === 'permission') {
+    showToast('你没有修改这条记录的权限，请联系创建者')
+    return true
+  }
+  showToast('保存失败，请检查网络后重试')
+  return false
 }
 
 /**
- * 版本冲突：编辑期间别人也保存了这条记录。
+ * 版本冲突：这条记录在云端已经有更新的版本。
  *
+ * 修复「页内并发写」之后，剩下的冲突只可能来自**另一台设备 / 另一个页面 / 另一位家属**，
+ * 或「上一次请求超时但服务端其实已落库、且读回确认也失败」的极少数情况。
  * 这里**不能**自作主张选一个 —— 两种做法都会让人丢数据：
  * 直接覆盖会抹掉对方刚填的内容，直接丢弃又会让本机用户白填一场。
- * 所以交给用户选，并把两个选项的后果写清楚。
+ * 所以交给用户选，并把两个选项的后果与云端最后修改时间写清楚（便于判断是不是自己另一台设备）。
  */
 async function resolveSaveConflict(): Promise<void> {
+  // 同一时刻只允许一个冲突框：并发的保存先等这次处理完，避免叠两个框、用户的选择作用到哪次不可预期
+  if (conflictResolution) return conflictResolution
+  const run = (async () => {
+    // 冲突时读一次云端（封顶 5 秒）：既用于提示里的「最后修改时间」，也让用户知道这不是本机缓存。
+    // ⚠️ 不能用缓存：缓存里正是冲突前那份旧数据。
+    let latest: DialysisSession | undefined
+    try {
+      latest = await withTimeout(repository.getSession(sessionId, { fresh: true }), 5000, undefined)
+    } catch (err) {
+      console.error(err)
+    }
+    const latestHint = latest
+      ? `\n\n云端最后修改：${formatDateTimeCN(latest.updatedAt)}${latest.operator ? `（记录人：${latest.operator}）` : ''}`
+      : ''
+    try {
+      await showConfirmDialog({
+        title: '这条记录已被更新',
+        message:
+          '你编辑期间，这条记录在云端已经有了新的版本（可能是另一台设备、另一个页面，或另一位家属保存的）。' +
+          `${latestHint}\n\n「重新加载」：放弃你刚才的修改，看最新保存的内容。\n「覆盖保存」：用你屏幕上的内容盖掉对方的。`,
+        confirmButtonText: '重新加载',
+        cancelButtonText: '覆盖保存',
+        messageAlign: 'left',
+      })
+      // fresh：缓存里是冲突前那份数据，重新加载必须绕过它，否则用户以为对方没改过
+      await load({ fresh: true })
+    } catch {
+      // 覆盖保存：用户已明确要用屏幕上的内容盖掉对方的 → 这次不带版本条件写
+      await persistSession({ force: true, override: true })
+    }
+  })()
+  conflictResolution = run
   try {
-    await showConfirmDialog({
-      title: '这条记录已被其他人修改',
-      message:
-        '你编辑期间，另一位家属也保存了这条记录。\n\n「重新加载」：放弃你刚才的修改，看对方保存的内容。\n「覆盖保存」：用你屏幕上的内容盖掉对方的。',
-      confirmButtonText: '重新加载',
-      cancelButtonText: '覆盖保存',
-      messageAlign: 'left',
-    })
-    // fresh：缓存里是冲突前那份数据，重新加载必须绕过它，否则用户以为对方没改过
-    await load({ fresh: true })
-  } catch {
-    // 覆盖保存：用户已明确要用屏幕上的内容盖掉对方的 → 这次不带版本条件写
-    await persistSession({ force: true, override: true })
+    await run
+  } finally {
+    conflictResolution = null
   }
 }
 
 onBeforeUnmount(() => {
+  // 页面已卸载：作废排队中的旧任务，别再写库、也别再排下一次保存
+  unmounted = true
+  sessionWriteEpoch += 1
   if (timer) clearTimeout(timer)
 })
 
@@ -535,68 +709,86 @@ function statusSnapshot(s: DialysisSession) {
   }
 }
 
-async function persistStatus(status: DialysisSession['status'], tip: string) {
-  if (!session.value) return
-  if (statusBusy.value) return // M2：连点两次会把状态又翻回去
-  const s = session.value
-  const prev = statusSnapshot(s)
-  statusBusy.value = true
+/**
+ * 把一次状态变更的意图应用到记录上（在队列任务里要重新应用一次：
+ * 排队期间 `session.value` 可能被后台合并 / 重新加载替换成另一个对象）。
+ */
+function applyStatusIntent(s: DialysisSession, status: DialysisSession['status'], fromStatus: DialysisSession['status']) {
   // M5：切回「进行中」时一并清空中止信息。否则脏数据留在库里，
   // 下次真中止时 openAbort 会无条件回填上一次的中止时间。
   if (status === 'ongoing') {
     s.abortedAt = null
     s.abortTags = []
     s.abortReason = null
-  } else if (prev.status === 'ongoing') {
+  } else if (fromStatus === 'ongoing') {
     // 需求①：进行中的记录一直是「实时跟随当前档案」的，**首次**退出进行中（完成 / 中止）
     // 的这一刻要把当前档案值固化进快照 —— 那之后 resolveEffectiveConfig 就改走快照，
     // 历史数字从此固定（给医生看过的报告不会再变）。
     //
-    // ⚠️ `prev.status === 'ongoing'` 这个前置判断是**纵深防御**，目前恒为真：
-    // `persistStatus` 的三个调用点都是「进行中 → 完成」或「X → 进行中」，
-    // 而后一条走的是上面 `status === 'ongoing'` 的分支，进不到这里。
-    // 真正的「已完成/已中止 → 中止」路径是 `confirmAbort`（那里有自己的同名校验，
-    // 且**可以**从非 ongoing 状态进入，必须保留）。
-    // 这里仍然写着判断，是为了防止将来新增调用点（例如给已完成的记录补录信息）时
-    // 悄悄把今天的档案值写进 2 个月前那次透析的冻结快照 ——
-    // 那会让上机前实际从 66.6 变成 65.0，直接违反「历史报告数字不可变」。
+    // ⚠️ 只有「原本就是进行中」才固化：给已完成的记录补录信息时再固化一次，
+    // 就会用今天的档案值改写 2 个月前那次透析的历史数字（违反「历史报告数字不可变」）。
     snapshotConfigInto(s, patient.value)
   }
   s.status = status
-  s.updatedAt = Date.now()
-  let ok = true
-  try {
-    const iso = await repository.saveSession(s, knownUpdatedAtIso)
-    if (iso) s.updatedAtIso = iso
-  } catch (err) {
-    console.error(err)
-    ok = false
-    if (isConflictError(err)) {
-      Object.assign(s, prev) // 先回滚界面
-      statusBusy.value = false
-      // ⚠️ 这里**不能**走 resolveSaveConflict：它的「覆盖保存」最终调用 persistSession，
-      // 而 persistSession 只写表单字段（日期/体重/备注…），**不含 status / 中止信息** ——
-      // 用户点了「覆盖保存」会看到「已保存」，可这次的状态改动其实被丢掉了。
-      // 状态类写入冲突后只能让用户重新加载、重新操作。
-      showToast('这条记录已被其他人修改，已为你重新加载，请重新操作')
-      await load({ fresh: true })
-      return
-    }
-    if (isNotFoundError(err)) {
-      statusBusy.value = false
-      showToast('这条记录已被删除')
-      router.replace('/')
-      return
-    }
-    showToast('状态保存失败，请检查网络后重试')
-  }
-  if (ok) {
-    markStateKnown()
-    showToast(tip)
-  } else {
-    Object.assign(s, prev) // 写失败就回滚，避免页面显示一个云端并没有的状态
-  }
+}
+
+/** 状态类写入失败时回滚状态字段（**不动表单**：用户输入的内容要保留，可以重试） */
+function rollbackStatusFields(target: DialysisSession, prev: ReturnType<typeof statusSnapshot>) {
+  target.status = prev.status
+  target.abortedAt = prev.abortedAt
+  target.abortTags = [...prev.abortTags]
+  target.abortReason = prev.abortReason
+  target.wheelchairWeightUsed = prev.wheelchairWeightUsed
+  target.rinseBackVolumeUsed = prev.rinseBackVolumeUsed
+  target.updatedAt = prev.updatedAt
+}
+
+async function persistStatus(status: DialysisSession['status'], tip: string) {
+  if (!session.value) return
+  if (statusBusy.value) return // M2：连点两次会把状态又翻回去
+  const s = session.value
+  const prev = statusSnapshot(s)
+  statusBusy.value = true
+  // 乐观 UI：先把状态改掉（按钮 loading 挡住重复点击）；真正写库在串行队列里执行
+  applyStatusIntent(s, status, prev.status)
+  const epoch = sessionWriteEpoch
+  const result = await enqueueSessionWrite(async (): Promise<SaveResult> => {
+    if (epoch !== sessionWriteEpoch || unmounted || !loaded) return { ok: true, skipped: true }
+    const cur = session.value
+    if (!cur) return { ok: true, skipped: true }
+    // 排队期间 session 可能被后台合并 / 重新加载替换：重新应用本次意图
+    applyStatusIntent(cur, status, cur.status === status ? prev.status : cur.status)
+    // **关键**：把最新表单一起写进去。否则「填完下机后体重立刻点完成」会用记录里的旧体重
+    // 整行覆盖，而成功后又会把当前表单标成已保存 —— 刚填的下机后体重静默丢失。
+    syncFormInto(cur)
+    // 前一个排队任务可能已经把同样的状态 + 表单写进去了：跳过重复请求
+    if (stateSnapshot() === knownSnapshot) return { ok: true, skipped: true }
+    const sentSnapshot = stateSnapshot()
+    return saveRow(false, sentSnapshot, { reschedule: true })
+  })
   statusBusy.value = false
+  if (result.ok) {
+    showToast(tip)
+    return
+  }
+  // 写失败：回滚状态字段，页面不能显示云端并不存在的状态。
+  // （只有还是同一个对象时才回滚；若已被重新加载替换，以加载到的内容为准）
+  if (session.value === s) rollbackStatusFields(s, prev)
+  if (result.failure === 'notfound') {
+    showToast('这条记录已被删除')
+    router.replace('/')
+    return
+  }
+  if (result.failure === 'conflict') {
+    // ⚠️ 这里**不能**走 resolveSaveConflict：它的「覆盖保存」最终调用 persistSession，
+    // 而 persistSession 只写表单字段（日期/体重/备注…），**不含 status / 中止信息** ——
+    // 用户点了「覆盖保存」会看到「已保存」，可这次的状态改动其实被丢掉了。
+    // 状态类写入冲突后只能让用户重新加载、重新操作。
+    showToast('这条记录已被修改，已为你重新加载，请重新操作')
+    await load({ fresh: true })
+    return
+  }
+  showToast('状态保存失败，请检查网络后重试')
 }
 
 async function toggleStatus() {
@@ -668,43 +860,70 @@ function toggleAbortTag(key: string) {
   else abortForm.tags.push(key)
 }
 
+/** 一次「中止」的意图：中止时间/原因/标签，以及是否属于「进行中 → 中止」的状态转换 */
+interface AbortIntent {
+  abortedAt: number
+  abortTags: string[]
+  abortReason: string | null
+  fromStatus: DialysisSession['status']
+}
+
+/** 把中止意图应用到记录上（排队任务里要重新应用：session 可能已被替换） */
+function applyAbortIntent(s: DialysisSession, intent: AbortIntent) {
+  s.abortedAt = intent.abortedAt
+  s.abortTags = [...intent.abortTags]
+  s.abortReason = intent.abortReason
+  // ⚠️ 只在「原本是进行中」时固化快照（同 persistStatus 的理由）：
+  // 已中止的记录有「补充中止原因 / 修改中止信息」入口，那条路径是**编辑**不是状态转换，
+  // 再固化一次就会用今天的档案值改写 2 个月前那次透析的历史数字。
+  if (intent.fromStatus === 'ongoing') snapshotConfigInto(s, patient.value)
+  s.status = 'aborted'
+}
+
 async function confirmAbort() {
   if (!session.value || statusBusy.value) return
   const s = session.value
   const prev = statusSnapshot(s)
-  s.abortedAt = combineDateTime(abortForm.date, abortForm.time)
-  s.abortTags = [...abortForm.tags]
-  s.abortReason = abortForm.reason.trim() || null
-  // ⚠️ 只在「原本是进行中」时固化快照（同 persistStatus 的理由）：
-  // 已中止的记录有「补充中止原因 / 修改中止信息」入口，那条路径是**编辑**不是状态转换，
-  // 再固化一次就会用今天的档案值改写 2 个月前那次透析的历史数字。
-  if (prev.status === 'ongoing') snapshotConfigInto(s, patient.value)
-  s.status = 'aborted'
-  s.updatedAt = Date.now()
+  const intent: AbortIntent = {
+    abortedAt: combineDateTime(abortForm.date, abortForm.time),
+    abortTags: [...abortForm.tags],
+    abortReason: abortForm.reason.trim() || null,
+    fromStatus: prev.status,
+  }
   statusBusy.value = true
-  try {
+  // 乐观 UI：先把中止信息反映到页面（按钮 loading 挡住重复点击）；真正写库在串行队列里执行
+  applyAbortIntent(s, intent)
+  const epoch = sessionWriteEpoch
+  const result = await enqueueSessionWrite(async (): Promise<SaveResult> => {
+    if (epoch !== sessionWriteEpoch || unmounted || !loaded) return { ok: true, skipped: true }
+    const cur = session.value
+    if (!cur) return { ok: true, skipped: true }
+    applyAbortIntent(cur, intent)
+    // 同 persistStatus：中止也是一次整行覆盖，必须把刚填的表单字段一起写进去
+    syncFormInto(cur)
+    if (stateSnapshot() === knownSnapshot) return { ok: true, skipped: true }
+    const sentSnapshot = stateSnapshot()
     // ⚠️ 这也是一次**整行覆盖**（状态 + 中止信息），必须带乐观锁版本号：
     // 不带的话，另一位家属刚改的体重会被这次保存整段抹掉。
     // 也不能用 tryWrite —— 它会把 ConflictError 一起吞成 false，分不出冲突与网络失败。
-    const iso = await repository.saveSession(s, knownUpdatedAtIso)
-    if (iso) s.updatedAtIso = iso
-    markStateKnown()
+    return saveRow(false, sentSnapshot, { reschedule: true })
+  })
+  statusBusy.value = false
+  if (result.ok) {
     showAbort.value = false
     showToast('已标记中止')
-  } catch (err) {
-    console.error(err)
-    Object.assign(s, prev) // 弹窗不关：用户填的内容还在，可以重试
-    if (isNotFoundError(err)) {
-      showToast('这条记录已被删除')
-      router.replace('/')
-      return
-    }
-    // 不做「覆盖保存」：覆盖走的是 persistSession，它只写表单字段，
-    // 会把这次的状态改动丢掉却提示成功 —— 那是在骗用户
-    showToast(isConflictError(err) ? '这条记录已被其他人修改，请重新打开后再试' : '保存失败，请检查网络后重试')
-  } finally {
-    statusBusy.value = false
+    return
   }
+  // 弹窗不关：用户填的内容还在，可以重试
+  if (session.value === s) rollbackStatusFields(s, prev)
+  if (result.failure === 'notfound') {
+    showToast('这条记录已被删除')
+    router.replace('/')
+    return
+  }
+  // 不做「覆盖保存」：覆盖走的是 persistSession，它只写表单字段，
+  // 会把这次的状态改动丢掉却提示成功 —— 那是在骗用户
+  showToast(result.failure === 'conflict' ? '这条记录已被修改，请重新打开后再试' : '保存失败，请检查网络后重试')
 }
 
 function openBp() {

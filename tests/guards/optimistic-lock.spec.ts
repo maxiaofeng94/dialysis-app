@@ -118,13 +118,30 @@ describe('乐观锁覆盖守卫', () => {
   /**
    * 整行覆盖的每一处调用点都要带版本号（或明确是「新建」不需要）。
    * 曾经漏了 `confirmAbort` 的 `saveSession(s)` —— 它会把对方刚改的体重整段抹掉。
+   *
+   * 本轮收敛成**单一出口**：详情页有三个整行写入口（防抖保存 / 标记完成 / 中止），
+   * 它们如果在 HTTP 层并发，会带同一个旧版本号 → 后到者被云端判成冲突（单人也会弹
+   * 「已被其他人修改」）。所以只允许一个原始 `repository.saveSession(` 调用点，
+   * 所有写路径都必须经过它（它包在 `enqueueSessionWrite` 串行队列里执行）。
    */
-  it('SessionView 里所有整行写入都带版本号', () => {
+  it('SessionView 里所有整行写入都带版本号，且收敛到同一个串行队列出口', () => {
     const session = readFileSync(resolve(process.cwd(), 'src/views/SessionView.vue'), 'utf8')
     const calls = [...session.matchAll(/repository\.saveSession\(([^)]*)\)/g)].map((m) => m[1])
-    expect(calls.length).toBeGreaterThanOrEqual(3)
-    for (const args of calls) {
-      expect(args, `saveSession(${args}) 没有带乐观锁版本号`).toMatch(/knownUpdatedAtIso|override/)
-    }
+    expect(calls.length).toBe(1)
+    expect(calls[0], `saveSession(${calls[0]}) 没有带乐观锁版本号`).toMatch(/expected|knownUpdatedAtIso|override/)
+    // 版本号必须来自「执行时的最新已知版本」（override 才允许不带条件）
+    expect(session).toMatch(/const expected = override \? null : knownUpdatedAtIso/)
+    // 串行队列必须真的被三个写入口用到（定义处带泛型 <T>，不在这份计数里）
+    expect(session).toMatch(/function enqueueSessionWrite/)
+    expect([...session.matchAll(/enqueueSessionWrite\(/g)].length).toBeGreaterThanOrEqual(3)
+  })
+
+  /**
+   * 「保存期间用户又输入」的场景：成功后只能把**发起请求时的那份表单**标成已保存。
+   * 如果拿 await 之后的当前表单来标，新输入会被误认为已保存，下一次防抖保存直接短路 → 静默丢数据。
+   */
+  it('保存成功后只标记「本次真正写出去」的快照（不能拿当前表单顶替）', () => {
+    const session = readFileSync(resolve(process.cwd(), 'src/views/SessionView.vue'), 'utf8')
+    expect(session).toMatch(/knownSnapshot = sentSnapshot/)
   })
 })

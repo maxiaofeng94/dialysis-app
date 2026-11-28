@@ -1156,3 +1156,48 @@ describe('cachedRepository · 血压心率（pulse）的缓存往返', () => {
     expect((await cacheGet<{ pulse: number | null }[]>('bps:s2'))!.value[0].pulse).toBeNull()
   })
 })
+
+/**
+ * 详情页乐观锁依赖 `session:<id>` 缓存里的 `updatedAtIso`：缓存里一旦是旧版本，
+ * 下一次保存就会带着过期版本号撞 0 行，变成「单人也被判成冲突」。
+ *
+ * 两条纪律：
+ * ① `fresh: true`（冲突后「重新加载」）必须直接读云端，不能复用冲突前就发出的在途刷新；
+ * ② 后台刷新回来的旧快照不能覆盖更新的缓存（刷新请求可能比保存更早发出）。
+ */
+describe('cachedRepository · 详情页乐观锁：缓存不能被旧快照覆盖', () => {
+  it('fresh 读直接读云端，不复用冲突前发出的在途刷新', async () => {
+    // 缓存里是旧版本；第一次读会因「缓存过期」触发一个后台刷新（这里让它一直挂起，模拟弱网）
+    await putRawCache('session:s1', makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 1000, notes: '旧缓存' }), 0)
+    const inflight = new Promise<ReturnType<typeof makeSession> | undefined>(() => {})
+    cloud.getSession
+      .mockReturnValueOnce(inflight) // 后台刷新：一直不回来
+      .mockResolvedValueOnce(makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 2000, notes: '云端最新' }))
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧缓存')
+    const fresh = await cachedCloudRepository.getSession('s1', { fresh: true })
+
+    expect(fresh?.notes).toBe('云端最新')
+    expect(fresh?.updatedAtIso).toBe('V1')
+    // fresh 读到的内容也要写回缓存，下一次进页面不会又读到旧版本
+    expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
+  })
+
+  it('后台刷新拿到的旧快照不能覆盖更新的缓存', async () => {
+    // 缓存里是「刚保存成功」的新版本，但时间戳做成过期来触发后台刷新
+    await putRawCache(
+      'session:s1',
+      makeSession({ id: 's1', updatedAtIso: 'V2', updatedAt: 2000, notes: '刚保存的新值' }),
+      0,
+    )
+    // 云端返回的是旧值（刷新请求比保存更早发出，回来得却更晚）
+    cloud.getSession.mockResolvedValue(makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 1000, notes: '旧值' }))
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('刚保存的新值')
+    await flushAsync()
+
+    const cached = await cacheGet<{ updatedAtIso?: string | null; notes?: string | null }>('session:s1')
+    expect(cached?.value.updatedAtIso).toBe('V2')
+    expect(cached?.value.notes).toBe('刚保存的新值')
+  })
+})

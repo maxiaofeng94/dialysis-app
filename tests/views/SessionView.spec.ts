@@ -949,7 +949,7 @@ describe('SessionView · H1 写失败必须让用户看见', () => {
       expect.objectContaining({ title: '还有修改没保存' }),
     )
     expect(mocks.showConfirmDialog).not.toHaveBeenCalledWith(
-      expect.objectContaining({ title: '这条记录已被其他人修改' }),
+      expect.objectContaining({ title: '这条记录已被更新' }),
     )
     expect(router.currentRoute.value.path).toBe('/session/session-1')
   })
@@ -2446,5 +2446,170 @@ describe('SessionView · 跨病人归属校验（评审 S2）', () => {
     expect(router.currentRoute.value.path).toBe('/session/session-1')
     // 80 − 13.4 = 66.6（进行中跟随档案）
     expect(w.findAll('.flow-val')[0].text()).toBe('66.6kg')
+  })
+})
+
+/**
+ * 单人编辑时的「假冲突」（本轮修复的主因）。
+ *
+ * 详情页有 3 个整行写入口：400ms 防抖的 `persistSession`、标记完成/改为进行中的
+ * `persistStatus`、中止的 `confirmAbort`。它们之间原本没有任何互斥，而乐观锁版本号
+ * 只在保存**成功返回后**才推进 —— 于是两个在飞请求带的是同一个旧版本号，后到数据库的
+ * 那个必然命中 0 行，被云端判成 `ConflictError`：只有自己一个人用也会弹
+ * 「这条记录已被其他人修改」。
+ *
+ * 修复口径：所有整行写走同一个串行队列、执行时才取最新版本号、只把「本次真正写出去的
+ * 那份表单」标成已保存（保存期间的新输入自动补存）、网络失败时读回确认是否其实已落库。
+ *
+ * ⚠️ 这些用例在修复前必须是红的（对抗性验证的基线，评审会复核）。
+ */
+describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队列）', () => {
+  const V0 = '2024-01-10T09:00:00.000000+00:00'
+  const V1 = '2024-01-10T10:00:00.000000+00:00'
+  const V2 = '2024-01-10T11:00:00.000000+00:00'
+
+  /** 手动控制返回时机的 Promise：用来模拟「请求还在飞」 */
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((res) => {
+      resolve = res
+    })
+    return { promise, resolve }
+  }
+
+  it('慢网下连续两次自动保存：串行执行，第二次带第一次返回的新版本，且不弹冲突', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    vi.mocked(repository.saveSession).mockReturnValueOnce(first.promise).mockResolvedValue(V1)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(repository.saveSession).toHaveBeenCalledTimes(1)
+
+    // 第一个请求还在飞时继续输入：修复前第二个请求会立刻发出（两次都带 V0 → 云端判冲突）
+    await fieldInput(w, '记录人').setValue('乙')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(repository.saveSession).toHaveBeenCalledTimes(1)
+
+    first.resolve(V1)
+    await flushPromises()
+    expect(repository.saveSession).toHaveBeenCalledTimes(2)
+    // 第二次必须带第一次返回的新版本，而不是发起时捕获的 V0
+    expect(vi.mocked(repository.saveSession).mock.calls[1][1]).toBe(V1)
+    expect(mocks.showConfirmDialog).not.toHaveBeenCalled()
+    expect(w).toBeTruthy()
+    vi.useRealTimers()
+  })
+
+  it('保存请求在飞时继续输入：返回后自动补存最新内容，不把新输入误标成已保存', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    vi.mocked(repository.saveSession).mockReturnValueOnce(first.promise).mockResolvedValue(V1)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 发出但挂起
+    // R1 在飞时又输入了内容：修复前会被 markStateKnown 误标为「已保存」，之后不再写库
+    await fieldInput(w, '记录人').setValue('乙')
+    first.resolve(V1)
+    await flushPromises() // R1 返回，发现还有未保存改动 → 自动排一次补存
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+
+    const calls = vi.mocked(repository.saveSession).mock.calls
+    expect(calls.length).toBe(2)
+    expect((calls[1][0] as { operator: string | null }).operator).toBe('乙')
+    vi.useRealTimers()
+  })
+
+  it('填完下机后体重立刻点「标记完成」：最新体重与状态一起落库', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: null, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+    vi.mocked(repository.saveSession).mockResolvedValue(V1)
+
+    await weightInputs(w)[1].setValue('77') // 下机后称重
+    // 不等 400ms 防抖，立刻点「标记完成」
+    await buttonByText(w.find('.status-actions'), '标记完成').trigger('click')
+    await flushPromises()
+
+    const saved = vi.mocked(repository.saveSession).mock.calls.map((c) => c[0] as {
+      status: string
+      postWeightMeasured: number | null
+    })
+    const completed = saved.find((s) => s.status === 'completed')
+    expect(completed, '没有发出「标记完成」的保存请求').toBeTruthy()
+    // 修复前这里写的是 session 里的旧体重（null），成功后还会把「77 已保存」误标 →
+    // 刚填的下机后体重静默丢失
+    expect(completed!.postWeightMeasured).toBe(77)
+    vi.useRealTimers()
+  })
+
+  it('保存响应丢失但服务端其实已写入：自动读回确认，不弹冲突、下一次保存用新版本', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+    vi.mocked(repository.getSession).mockClear()
+    // 第一次写：网络错误（但服务端其实已经接受）
+    vi.mocked(repository.saveSession).mockRejectedValueOnce(new Error('network timeout'))
+    // 失败后读回：内容正是本次提交的那份，且版本已经前进
+    vi.mocked(repository.getSession).mockResolvedValueOnce(
+      makeSession({
+        id: 'session-1',
+        date: '2024-01-10',
+        preWeightMeasured: 80,
+        postWeightMeasured: null,
+        wheelchairWeightUsed: 20,
+        rinseBackVolumeUsed: 300,
+        status: 'ongoing',
+        operator: '甲',
+        notes: null,
+        updatedAt: 1_700_000_500_000,
+        updatedAtIso: V1,
+      }),
+    )
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+
+    expect(repository.getSession).toHaveBeenCalledWith('session-1', { fresh: true })
+    expect(mocks.showToast).not.toHaveBeenCalledWith('保存失败，请检查网络后重试')
+    expect(mocks.showConfirmDialog).not.toHaveBeenCalled()
+
+    // 下一次保存必须带读回来的新版本（不能拿旧版本去撞 0 行）
+    vi.mocked(repository.saveSession).mockResolvedValue(V2)
+    await fieldInput(w, '记录人').setValue('乙')
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+    expect(vi.mocked(repository.saveSession).mock.calls[1][1]).toBe(V1)
+    vi.useRealTimers()
+  })
+
+  it('云端确实有别人更新的内容：仍然弹冲突框（多人保护不退化）', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+    vi.mocked(repository.saveSession).mockRejectedValueOnce(Object.assign(new Error('冲突'), { name: 'ConflictError' }))
+    // 冲突后弹框前会 fresh 读一次（用于在提示里显示云端最后修改时间）
+    vi.mocked(repository.getSession).mockResolvedValueOnce(
+      makeSession({ id: 'session-1', notes: '另一端改的', updatedAt: 1_700_000_500_000, updatedAtIso: V1 }),
+    )
+    mocks.showConfirmDialog.mockResolvedValueOnce(undefined) // 点「重新加载」
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+
+    expect(mocks.showConfirmDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ title: '这条记录已被更新' }),
+    )
+    expect(w).toBeTruthy()
+    vi.useRealTimers()
   })
 })

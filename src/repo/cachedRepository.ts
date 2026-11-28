@@ -275,9 +275,26 @@ export const cachedCloudRepository: Repository = {
     return cacheFirst(K.sessions(patientId), () => cloudRepository.listSessions(patientId))
   },
   async getSession(id, opts) {
-    // fresh：乐观锁冲突后的「重新加载」必须绕过缓存 —— 缓存里正是冲突前那份旧数据
-    if (opts?.fresh) await cacheDelete([K.session(id)])
-    const v = await cacheFirst<DialysisSession | null>(K.session(id), async () => (await cloudRepository.getSession(id)) ?? null)
+    // fresh：乐观锁冲突后的「重新加载」必须拿到服务端**当前**的版本。
+    // 不能只 `cacheDelete` 再走 cacheFirst —— 没有缓存时 cacheFirst 会走 dedupe，
+    // 可能复用一个**冲突前**就发出的在途刷新，拿回来的还是旧快照（用户点了重新加载却再次冲突）；
+    // 更不能命中缓存：缓存里正是冲突前那份旧数据。
+    if (opts?.fresh) {
+      const latest = (await cloudRepository.getSession(id)) ?? null
+      await cacheSet(K.session(id), latest)
+      return latest ?? undefined
+    }
+    const v = await cacheFirst<DialysisSession | null>(K.session(id), async () => {
+      const remote = (await cloudRepository.getSession(id)) ?? null
+      if (!remote) return remote
+      // 后台刷新请求可能比「刚成功的保存」更早发出：回来的是**旧快照**。
+      // 绝不能把更旧的版本写回缓存 —— 否则重新进入页面会读到旧 updatedAtIso，
+      // 第一次保存就带着过期版本号撞 0 行，又变成「单人也被判成冲突」。
+      const cached = await cacheGet<DialysisSession | null>(K.session(id))
+      const cur = cached?.value
+      if (cur && cur.id === remote.id && cur.updatedAt > remote.updatedAt) return cur
+      return remote
+    })
     return v ?? undefined
   },
   async saveSession(session, expectedUpdatedAt) {
