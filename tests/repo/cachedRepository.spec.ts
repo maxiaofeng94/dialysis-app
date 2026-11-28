@@ -1183,21 +1183,35 @@ describe('cachedRepository · 详情页乐观锁：缓存不能被旧快照覆�
     expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
   })
 
-  it('后台刷新拿到的旧快照不能覆盖更新的缓存', async () => {
-    // 缓存里是「刚保存成功」的新版本，但时间戳做成过期来触发后台刷新
-    await putRawCache(
-      'session:s1',
-      makeSession({ id: 's1', updatedAtIso: 'V2', updatedAt: 2000, notes: '刚保存的新值' }),
-      0,
-    )
-    // 云端返回的是旧值（刷新请求比保存更早发出，回来得却更晚）
-    cloud.getSession.mockResolvedValue(makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 1000, notes: '旧值' }))
+  it('保存前发出的后台刷新返回旧快照时，不能覆盖保存后的缓存（与设备时钟无关）', async () => {
+    // 缓存里是保存前的 V0；`updatedAt` 故意比新版本大 —— 模拟「写 V0 的另一台设备时钟偏快」，
+    // 因此旧实现里「比较毫秒谁更新」会误判成远端更新，把旧快照写回缓存。
+    const v0 = makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 5000, notes: '旧值' })
+    await putRawCache('session:s1', v0, 0)
 
-    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('刚保存的新值')
-    await flushAsync()
+    // 后台刷新请求「在保存之前发出、保存之后才回来」，返回的是旧快照 V0
+    let releaseRefresh!: (value: ReturnType<typeof makeSession>) => void
+    const refresh = new Promise<ReturnType<typeof makeSession>>((resolve) => {
+      releaseRefresh = resolve
+    })
+    cloud.getSession.mockReturnValueOnce(refresh)
+    const versionBefore = cacheVersion.value
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧值') // 命中缓存，同时后台刷新在飞
+
+    // 保存成功：V0 → V1（V0 被登记为「已知过时基版本」；本机时钟比写 V0 的设备慢，毫秒反而更小）
+    const saved = makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 1000, notes: '新值' })
+    cloud.saveSession.mockResolvedValue('V1')
+    await cachedCloudRepository.saveSession(saved, 'V0')
+    expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
+
+    // 旧刷新这时才回来：必须按「这个版本已被本机保存覆盖」判定，不能把缓存盖回 V0
+    // （否则重新进页面第一次保存就带过期版本号 → 单人假冲突）
+    releaseRefresh(v0)
+    await vi.waitFor(() => expect(cacheVersion.value).toBeGreaterThan(versionBefore))
 
     const cached = await cacheGet<{ updatedAtIso?: string | null; notes?: string | null }>('session:s1')
-    expect(cached?.value.updatedAtIso).toBe('V2')
-    expect(cached?.value.notes).toBe('刚保存的新值')
+    expect(cached?.value.updatedAtIso).toBe('V1')
+    expect(cached?.value.notes).toBe('新值')
   })
 })

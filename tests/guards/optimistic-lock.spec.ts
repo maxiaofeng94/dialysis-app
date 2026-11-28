@@ -19,6 +19,13 @@ import { resolve } from 'node:path'
 
 const src = readFileSync(resolve(process.cwd(), 'src/repo/repository.ts'), 'utf8')
 
+const read = (rel: string) => readFileSync(resolve(process.cwd(), rel), 'utf8')
+
+/** 去掉注释，避免注释里的示例代码 / 说明文字造成误判（与其它 guard 一致） */
+function stripComments(input: string): string {
+  return input.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+}
+
 /** 必须带乐观锁版本参数的方法（整行覆盖 / 整表替换） */
 const VERSIONED = ['savePatient', 'saveSession', 'replaceAdverseReactions']
 
@@ -125,15 +132,58 @@ describe('乐观锁覆盖守卫', () => {
    * 所有写路径都必须经过它（它包在 `enqueueSessionWrite` 串行队列里执行）。
    */
   it('SessionView 里所有整行写入都带版本号，且收敛到同一个串行队列出口', () => {
-    const session = readFileSync(resolve(process.cwd(), 'src/views/SessionView.vue'), 'utf8')
-    const calls = [...session.matchAll(/repository\.saveSession\(([^)]*)\)/g)].map((m) => m[1])
+    const clean = stripComments(read('src/views/SessionView.vue'))
+
+    // ① 只允许一个原始 saveSession 调用点，且必须带版本参数
+    const calls = [...clean.matchAll(/repository\.saveSession\(([^)]*)\)/g)].map((m) => m[1])
     expect(calls.length).toBe(1)
     expect(calls[0], `saveSession(${calls[0]}) 没有带乐观锁版本号`).toMatch(/expected|knownUpdatedAtIso|override/)
     // 版本号必须来自「执行时的最新已知版本」（override 才允许不带条件）
-    expect(session).toMatch(/const expected = override \? null : knownUpdatedAtIso/)
-    // 串行队列必须真的被三个写入口用到（定义处带泛型 <T>，不在这份计数里）
-    expect(session).toMatch(/function enqueueSessionWrite/)
-    expect([...session.matchAll(/enqueueSessionWrite\(/g)].length).toBeGreaterThanOrEqual(3)
+    expect(clean).toMatch(/const expected = override \? null : knownUpdatedAtIso/)
+
+    // ② 三个整行写入口必须各自把任务塞进同一个串行队列 —— 不能只写一行注释/定义糊弄过去
+    for (const fn of ['persistSession', 'persistStatus', 'confirmAbort']) {
+      const start = clean.indexOf(`function ${fn}(`)
+      expect(start, `找不到 ${fn}`).toBeGreaterThan(-1)
+      const body = clean.slice(start, clean.indexOf('\n}\n', start))
+      expect(body, `${fn} 没有走 enqueueSessionWrite（并发写会带同一个旧版本号）`).toMatch(/enqueueSessionWrite\(/)
+    }
+
+    // ③ 原始 saveSession 只允许出现在 saveRow 体内；其它写路径必须经 saveRow（否则会绕过队列）
+    const saveRowStart = clean.indexOf('async function saveRow(')
+    expect(saveRowStart).toBeGreaterThan(-1)
+    const nextFn = clean.indexOf('\nasync function', saveRowStart + 10)
+    const saveRowEnd = nextFn === -1 ? clean.length : nextFn
+    expect(clean.slice(saveRowStart, saveRowEnd)).toContain('repository.saveSession(')
+    const saveCallIdx = clean.indexOf('repository.saveSession(')
+    expect(saveCallIdx).toBeGreaterThan(saveRowStart)
+    expect(saveCallIdx).toBeLessThan(saveRowEnd)
+    // saveRow 自身只被三个队列任务调用（定义 1 次 + 调用 3 次），新增写路径必须自己入队
+    expect([...clean.matchAll(/\bsaveRow\(/g)].length).toBe(4)
+  })
+
+  /**
+   * 失败自愈（请求超时但服务端其实已落库）必须比对「发送那一刻的内容快照」。
+   * 如果比对可变的 `session.value`，用户在请求期间点了「标记完成 / 中止」，
+   * 乐观 UI 会改掉 status → 把「自己写的」误判成「别人改的」，下次保存又变成假冲突。
+   */
+  it('失败自愈比对的是「发送时的内容快照」，不是可变的当前对象', () => {
+    const clean = stripComments(read('src/views/SessionView.vue'))
+    expect(clean).toMatch(/writtenContent\(latest\) !== sentContent/)
+    expect(clean).toMatch(/adoptRemoteWriteIfMine\(expected, sentSnapshot, sentContent\)/)
+  })
+
+  /**
+   * 状态 / 中止的整行写会顺带把表单字段写进云端（本轮为「不丢刚填的体重」而加），
+   * 所以它们**必须**和表单保存一样过量程校验，否则越界值会静默入库。
+   */
+  it('状态 / 中止的整行写必须过量程校验（syncFormInto 之后不能绕过 M6）', () => {
+    const clean = stripComments(read('src/views/SessionView.vue'))
+    for (const fn of ['persistStatus', 'confirmAbort']) {
+      const start = clean.indexOf(`function ${fn}(`)
+      const body = clean.slice(start, clean.indexOf('\n}\n', start))
+      expect(body, `${fn} 合并表单前没有过量程校验`).toMatch(/formRangeTip\(\)/)
+    }
   })
 
   /**
@@ -141,7 +191,7 @@ describe('乐观锁覆盖守卫', () => {
    * 如果拿 await 之后的当前表单来标，新输入会被误认为已保存，下一次防抖保存直接短路 → 静默丢数据。
    */
   it('保存成功后只标记「本次真正写出去」的快照（不能拿当前表单顶替）', () => {
-    const session = readFileSync(resolve(process.cwd(), 'src/views/SessionView.vue'), 'utf8')
+    const session = stripComments(read('src/views/SessionView.vue'))
     expect(session).toMatch(/knownSnapshot = sentSnapshot/)
   })
 })
