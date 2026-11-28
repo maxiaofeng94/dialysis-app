@@ -792,10 +792,10 @@ async function persistStatus(status: DialysisSession['status'], tip: string) {
       // （旧实现状态写不带表单，这条通道不存在；本轮加了 syncFormInto 就必须一起补上校验）。
       const rangeTip = formRangeTip()
       if (rangeTip) {
-        if (rangeTip !== lastRangeTip) {
-          lastRangeTip = rangeTip
-          showToast(`${rangeTip}（未保存）`)
-        }
+        // ⚠️ 显式操作（点按钮）每次都提示原因：`lastRangeTip` 去重只用于防抖自动保存，
+        // 否则用户第一次看到提示、第二次点「标记完成」就毫无反馈（像 App 卡死）。
+        lastRangeTip = rangeTip
+        showToast(`${rangeTip}（未保存）`)
         return { ok: false, failure: 'invalid' }
       }
       lastRangeTip = null
@@ -819,10 +819,13 @@ async function persistStatus(status: DialysisSession['status'], tip: string) {
     if (!result.stale) showToast(tip)
     return
   }
-  // 任务执行时页面已被重新加载（用户选了「重新加载」）：以加载到的内容为准，不再回滚/打扰
-  if (unmounted || epoch !== sessionWriteEpoch) return
-  // 写失败：回滚状态字段，页面不能显示云端并不存在的状态。
+  // 写失败（含「任务作废」）都要先回滚乐观 UI：页面不能显示云端并不存在的状态。
+  // ⚠️ 回滚必须放在 stale 提前返回**之前**：若那次「重新加载」自己也失败了，
+  // `session.value` 仍是同一个对象，不回滚就会一直显示「已完成」而库里没有。
   if (session.value === s) rollbackStatusFields(s, prev)
+  if (unmounted) return
+  // 任务执行时页面已被重新加载（用户选了「重新加载」）：以加载到的内容为准，不再打扰
+  if (epoch !== sessionWriteEpoch) return
   if (result.failure === 'invalid') return // 量程提示已弹过，弹窗/按钮保持可重试
   if (result.failure === 'notfound') {
     showToast('这条记录已被删除')
@@ -954,10 +957,8 @@ async function confirmAbort() {
       // 同 persistStatus：中止也是一次整行覆盖、也要带表单，所以同样要过量程校验
       const rangeTip = formRangeTip()
       if (rangeTip) {
-        if (rangeTip !== lastRangeTip) {
-          lastRangeTip = rangeTip
-          showToast(`${rangeTip}（未保存）`)
-        }
+        lastRangeTip = rangeTip
+        showToast(`${rangeTip}（未保存）`)
         return { ok: false, failure: 'invalid' }
       }
       lastRangeTip = null
@@ -984,8 +985,15 @@ async function confirmAbort() {
     }
     return
   }
-  // 任务执行时页面已被重新加载：以加载到的内容为准，弹窗也随 load 一起重置
-  if (unmounted || epoch !== sessionWriteEpoch) return
+  if (unmounted) return
+  // 任务执行时页面已被重新加载（用户选了「重新加载」）：
+  // 加载成功时 `session.value` 已换新，弹窗应关掉（旧的中止表单叠在新数据上没有意义）；
+  // 若那次「重新加载」自己失败了（仍是同一个对象），回滚乐观 UI、弹窗保持打开可重试。
+  if (epoch !== sessionWriteEpoch) {
+    if (session.value === s) rollbackStatusFields(s, prev)
+    else showAbort.value = false
+    return
+  }
   // 弹窗不关：用户填的内容还在，可以重试
   if (session.value === s) rollbackStatusFields(s, prev)
   if (result.failure === 'invalid') return // 量程提示已弹过，弹窗保持打开可重试

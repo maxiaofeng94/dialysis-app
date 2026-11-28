@@ -49,35 +49,25 @@ const K = {
 const cacheFirst = cacheFirstWithRevalidate
 
 /**
- * 已确认过时的「保存前基版本」：session id → 一组 `updatedAtIso`。
+ * 每个 session 的「缓存权威写入」序号。
  *
- * 为什么需要：`cacheFirstWithRevalidate` 的后台刷新请求可能在「保存成功」之前就发出，
- * 回来后带着**保存前的旧版本**。若直接写回缓存，用户重新进入详情页会读到旧 `updatedAtIso`，
- * 第一次保存就带着过期版本号撞 0 行 —— 单人也会被误判成冲突。
+ * 为什么需要：`cacheFirstWithRevalidate` 的后台刷新请求可能在「保存成功 / 重新加载」**之前**
+ * 就发出，回来时带着保存前的旧快照。若直接写回缓存，用户重新进入详情页会读到旧
+ * `updatedAtIso`，第一次保存就带过期版本号撞 0 行 —— 单人也会被误判成冲突。
  *
- * 为什么不比较 `updatedAt` 毫秒：`updated_at` 由**写入端客户端**生成，两台手机时钟偏差时
- * 毫秒比较会误判谁更新；而「保存前的基版本」是本机保存时亲眼见过的**确切字符串**，
- * 后台刷新只要返回它，就一定已被覆盖 —— 与设备时钟无关。
+ * 判定方式：刷新任务开始时记下当时的序号，返回后若序号已经变了（期间发生过保存、
+ * fresh 重新加载或删除），说明这次刷新的结果已过时，不能写回缓存。
+ * 不比较 `updatedAt`（由写入端客户端生成，跨设备时钟偏差会误判），也不维护版本字符串名单
+ * （连续多次保存会把旧版本挤出名单）。回来时直接读**当前缓存**作为结果。
  */
-const staleBaseIso = new Map<string, Set<string>>()
-/** 每个 session 只记最近几代基版本，足够覆盖「一次保存期间最多几个在途刷新」 */
-const STALE_BASE_MAX = 5
+const cacheWriteSeq = new Map<string, number>()
 
-function rememberStaleBase(id: string, iso: string | null | undefined): void {
-  if (!iso) return
-  const set = staleBaseIso.get(id) ?? new Set<string>()
-  set.add(iso)
-  while (set.size > STALE_BASE_MAX) {
-    const first = set.values().next().value
-    if (first === undefined) break
-    set.delete(first)
-  }
-  staleBaseIso.set(id, set)
+function bumpCacheWriteSeq(id: string): void {
+  cacheWriteSeq.set(id, (cacheWriteSeq.get(id) ?? 0) + 1)
 }
 
-/** 这个版本是否已被本机保存覆盖过（后台刷新拿到它就不能写回缓存） */
-function isStaleBase(id: string, iso: string | null | undefined): boolean {
-  return !!iso && (staleBaseIso.get(id)?.has(iso) ?? false)
+function cacheWriteSeqOf(id: string): number {
+  return cacheWriteSeq.get(id) ?? 0
 }
 
 /** 写入/更新列表缓存中的一条（不存在则插入），并按给定规则排序 */
@@ -314,15 +304,15 @@ export const cachedCloudRepository: Repository = {
     if (opts?.fresh) {
       const latest = (await cloudRepository.getSession(id)) ?? null
       await cacheSet(K.session(id), latest)
+      bumpCacheWriteSeq(id)
       return latest ?? undefined
     }
     const v = await cacheFirst<DialysisSession | null>(K.session(id), async () => {
+      // 刷新任务开始时记下序号：期间若发生过保存 / fresh 重新加载，这次结果就是旧的
+      const seqAtStart = cacheWriteSeqOf(id)
       const remote = (await cloudRepository.getSession(id)) ?? null
-      if (!remote) return remote
-      // 后台刷新请求可能比「刚成功的保存」更早发出：回来的是**保存前的旧快照**。
-      // 若把它写回缓存，用户重新进入页面会读到旧 updatedAtIso，第一次保存就带过期版本号
-      // 撞 0 行 —— 又变成「单人也被告知冲突」。这里拒绝已知的旧基版本（与设备时钟无关）。
-      if (isStaleBase(id, remote.updatedAtIso)) {
+      if (cacheWriteSeqOf(id) !== seqAtStart) {
+        // 结果已过时：把**当前缓存**（保存后的最新内容）交回去，别拿它覆盖缓存
         const cached = await cacheGet<DialysisSession | null>(K.session(id))
         if (cached) return cached.value
       }
@@ -331,23 +321,18 @@ export const cachedCloudRepository: Repository = {
     return v ?? undefined
   },
   async saveSession(session, expectedUpdatedAt) {
-    // 记下「这次保存会覆盖掉的基版本」：之后任何带着它的后台刷新都不得写回缓存
-    let base = expectedUpdatedAt ?? null
-    if (!base) {
-      const cached = await cacheGet<DialysisSession | null>(K.session(session.id))
-      base = cached?.value?.updatedAtIso ?? null
-    }
     const iso = await cloudRepository.saveSession(session, expectedUpdatedAt)
-    rememberStaleBase(session.id, base)
     // 保存成功后必须把**新版本号**写回对象与缓存：页面下一次自动保存（防抖 400ms）
     // 如果还拿旧版本去比，会立刻「自己跟自己冲突」，用户莫名其妙被问「记录已被他人修改」。
     if (iso) session.updatedAtIso = iso
     await cacheSet(K.session(session.id), session)
+    // 序号 +1：任何「在本次保存之前发出」的后台刷新回来时都会发现序号变了，不能写回旧快照
+    bumpCacheWriteSeq(session.id)
     await upsertInto(K.sessions(session.patientId), session, byDateDesc)
     return iso
   },
   async deleteSession(id) {
-    staleBaseIso.delete(id)
+    bumpCacheWriteSeq(id)
     await cloudRepository.deleteSession(id)
     await cacheDelete([K.session(id), K.bps(id), K.bgs(id), K.bfs(id), K.ars(id)])
     // 不再依赖「单条 session 缓存」里的 patientId（可能刚被清掉、或本来就没缓存过）：

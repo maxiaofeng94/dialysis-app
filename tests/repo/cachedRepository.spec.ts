@@ -1183,9 +1183,9 @@ describe('cachedRepository · 详情页乐观锁：缓存不能被旧快照覆�
     expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
   })
 
-  it('保存前发出的后台刷新返回旧快照时，不能覆盖保存后的缓存（与设备时钟无关）', async () => {
+  it('保存前发出的后台刷新回来时已过时：不能覆盖保存后的缓存（与设备时钟无关）', async () => {
     // 缓存里是保存前的 V0；`updatedAt` 故意比新版本大 —— 模拟「写 V0 的另一台设备时钟偏快」，
-    // 因此旧实现里「比较毫秒谁更新」会误判成远端更新，把旧快照写回缓存。
+    // 因此「比较毫秒谁更新」的写法会误判成远端更新，把旧快照写回缓存。
     const v0 = makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 5000, notes: '旧值' })
     await putRawCache('session:s1', v0, 0)
 
@@ -1199,19 +1199,25 @@ describe('cachedRepository · 详情页乐观锁：缓存不能被旧快照覆�
 
     expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧值') // 命中缓存，同时后台刷新在飞
 
-    // 保存成功：V0 → V1（V0 被登记为「已知过时基版本」；本机时钟比写 V0 的设备慢，毫秒反而更小）
-    const saved = makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 1000, notes: '新值' })
-    cloud.saveSession.mockResolvedValue('V1')
-    await cachedCloudRepository.saveSession(saved, 'V0')
-    expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
+    // 连续保存多次（覆盖「旧实现只记最近几代版本、被挤出去就失效」的情况）：
+    // 最后一次保存后缓存应是 V6；本机时钟比写 V0 的设备慢，毫秒反而更小。
+    for (let i = 1; i <= 6; i++) {
+      const iso = `V${i}`
+      cloud.saveSession.mockResolvedValueOnce(iso)
+      await cachedCloudRepository.saveSession(
+        makeSession({ id: 's1', updatedAtIso: iso, updatedAt: i, notes: `新值${i}` }),
+        `V${i - 1}`,
+      )
+    }
+    expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V6')
 
-    // 旧刷新这时才回来：必须按「这个版本已被本机保存覆盖」判定，不能把缓存盖回 V0
+    // 旧刷新这时才回来：必须识别出「期间发生过保存」，不能把缓存盖回 V0
     // （否则重新进页面第一次保存就带过期版本号 → 单人假冲突）
     releaseRefresh(v0)
     await vi.waitFor(() => expect(cacheVersion.value).toBeGreaterThan(versionBefore))
 
     const cached = await cacheGet<{ updatedAtIso?: string | null; notes?: string | null }>('session:s1')
-    expect(cached?.value.updatedAtIso).toBe('V1')
-    expect(cached?.value.notes).toBe('新值')
+    expect(cached?.value.updatedAtIso).toBe('V6')
+    expect(cached?.value.notes).toBe('新值6')
   })
 })

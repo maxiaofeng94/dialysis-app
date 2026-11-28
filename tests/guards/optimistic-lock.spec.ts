@@ -19,7 +19,20 @@ import { resolve } from 'node:path'
 
 const src = readFileSync(resolve(process.cwd(), 'src/repo/repository.ts'), 'utf8')
 
-const read = (rel: string) => readFileSync(resolve(process.cwd(), rel), 'utf8')
+const read = (rel: string) =>
+  // ⚠️ 必须把 CRLF 归一化成 LF 再切片：Windows 工作区 checkout 出来是 CRLF
+  // （`core.autocrlf=true`），`indexOf('\n}\n')` 会恒为 -1 → slice(start, -1) 吞掉整个文件，
+  // 断言变成「后面的函数满足了前面的条件」—— 守卫在本机是假绿（CI 是 LF 所以只在本地骗人）。
+  readFileSync(resolve(process.cwd(), rel), 'utf8').replace(/\r\n/g, '\n')
+
+/** 取某函数体（到下一个顶层 `\n}\n` 为止）；切片失败必须显式报错，不能静默退化成整个文件 */
+function bodyOf(clean: string, name: string): string {
+  const start = clean.indexOf(`function ${name}(`)
+  expect(start, `找不到函数 ${name}`).toBeGreaterThan(-1)
+  const end = clean.indexOf('\n}\n', start)
+  expect(end, `${name} 的函数体切片失败（换行符未归一化？）`).toBeGreaterThan(start)
+  return clean.slice(start, end)
+}
 
 /** 去掉注释，避免注释里的示例代码 / 说明文字造成误判（与其它 guard 一致） */
 function stripComments(input: string): string {
@@ -143,21 +156,17 @@ describe('乐观锁覆盖守卫', () => {
 
     // ② 三个整行写入口必须各自把任务塞进同一个串行队列 —— 不能只写一行注释/定义糊弄过去
     for (const fn of ['persistSession', 'persistStatus', 'confirmAbort']) {
-      const start = clean.indexOf(`function ${fn}(`)
-      expect(start, `找不到 ${fn}`).toBeGreaterThan(-1)
-      const body = clean.slice(start, clean.indexOf('\n}\n', start))
+      const body = bodyOf(clean, fn)
       expect(body, `${fn} 没有走 enqueueSessionWrite（并发写会带同一个旧版本号）`).toMatch(/enqueueSessionWrite\(/)
     }
 
     // ③ 原始 saveSession 只允许出现在 saveRow 体内；其它写路径必须经 saveRow（否则会绕过队列）
-    const saveRowStart = clean.indexOf('async function saveRow(')
-    expect(saveRowStart).toBeGreaterThan(-1)
-    const nextFn = clean.indexOf('\nasync function', saveRowStart + 10)
-    const saveRowEnd = nextFn === -1 ? clean.length : nextFn
-    expect(clean.slice(saveRowStart, saveRowEnd)).toContain('repository.saveSession(')
+    const saveRowBody = bodyOf(clean, 'saveRow')
+    expect(saveRowBody).toContain('repository.saveSession(')
     const saveCallIdx = clean.indexOf('repository.saveSession(')
+    const saveRowStart = clean.indexOf('async function saveRow(')
     expect(saveCallIdx).toBeGreaterThan(saveRowStart)
-    expect(saveCallIdx).toBeLessThan(saveRowEnd)
+    expect(saveRowBody).toContain(clean.slice(saveCallIdx, saveCallIdx + 25))
     // saveRow 自身只被三个队列任务调用（定义 1 次 + 调用 3 次），新增写路径必须自己入队
     expect([...clean.matchAll(/\bsaveRow\(/g)].length).toBe(4)
   })
@@ -180,8 +189,7 @@ describe('乐观锁覆盖守卫', () => {
   it('状态 / 中止的整行写必须过量程校验（syncFormInto 之后不能绕过 M6）', () => {
     const clean = stripComments(read('src/views/SessionView.vue'))
     for (const fn of ['persistStatus', 'confirmAbort']) {
-      const start = clean.indexOf(`function ${fn}(`)
-      const body = clean.slice(start, clean.indexOf('\n}\n', start))
+      const body = bodyOf(clean, fn)
       expect(body, `${fn} 合并表单前没有过量程校验`).toMatch(/formRangeTip\(\)/)
     }
   })

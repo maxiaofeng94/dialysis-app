@@ -2967,4 +2967,23 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     expect(popup.isVisible()).toBe(true)
     vi.useRealTimers()
   })
+
+  it('越界时连续点两次「标记完成」：每次都要有提示（显式操作不能被 lastRangeTip 去重吞掉）', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+
+    await weightInputs(w)[2].setValue('999999')
+    await buttonByText(w.find('.status-actions'), '标记完成').trigger('click')
+    await flushPromises()
+    await buttonByText(w.find('.status-actions'), '标记完成').trigger('click')
+    await flushPromises()
+
+    const tip = '医生设定脱水量需在 0~10000ml 之间（未保存）'
+    expect(mocks.showToast.mock.calls.filter((c) => c[0] === tip).length).toBe(2)
+    expect(repository.saveSession).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
 })
