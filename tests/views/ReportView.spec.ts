@@ -380,7 +380,10 @@ describe('ReportView · 关键字段渲染', () => {
     expect(w.text()).toContain('备注：透析顺利')
   })
 
-  it('长备注与长不良反应描述完整渲染，并有换行样式挂点', async () => {
+  it('长文本数据完整渲染，并挂上换行样式类（样式声明由 text-wrap 守卫钉住）', async () => {
+    // 说明：jsdom 量不了真实排版，这里的文本断言只证明「数据没被字符截断」；
+    // 「换行/不溢出」的 CSS 声明由 tests/guards/text-wrap.spec.ts 的静态守卫保证，
+    // 视觉证据见浏览器实测记录。
     const longNotes =
       '本次透析中途出现低血压，已减慢血流量并补液；家属反馈夜间睡眠一般，下次复诊时请医生评估干体重。\n第二行补充说明。'
     const longDetail = '透析过程中出现明显胸闷伴恶心，持续约二十分钟，含服硝酸甘油后逐渐缓解，结束后仍有轻度乏力'
@@ -391,7 +394,7 @@ describe('ReportView · 关键字段渲染', () => {
       }),
     )
 
-    // 文本必须完整渲染（不是被截断成一段），样式挂点用于 pre-wrap / 自动换行
+    // `.report-notes` 是换行样式的挂点：删掉它/删掉样式守卫都会红（回退验证过）
     const notes = w.find('.report-notes')
     expect(notes.exists()).toBe(true)
     expect(notes.text()).toContain(longNotes)

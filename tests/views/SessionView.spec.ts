@@ -652,9 +652,11 @@ describe('SessionView · 不良反应', () => {
     expect(otherField!.find('textarea').element.value).toBe('发热')
   })
 
-  it('「其他」描述与「备注」是多行输入：长内容自动换行，不用点进去才能看全', async () => {
+  it('「其他」描述与「备注」是多行 textarea + autosize：长内容不会被单行输入截断', async () => {
     // 单行 <input> 不会换行：内容一长只能横向滚动，必须点进去拖动才看得到
     // （用户反馈「不良反应备注内容过长，没有换行显示完整内容」）。
+    // 视觉上的自动高度由 autosize 在运行时保证（jsdom 量不出高度），
+    // 这里守住「控件类型 + autosize 属性」，防止退回单行 input。
     const longOther = '透析过程中出现明显胸闷伴恶心，持续约二十分钟，含服硝酸甘油后逐渐缓解，结束后仍有轻度乏力'
     const longNotes = '本次透析中途出现低血压，已减慢血流量并补液；家属反馈夜间睡眠一般，下次复诊时请医生评估干体重。'
     const w = await mountSession(
