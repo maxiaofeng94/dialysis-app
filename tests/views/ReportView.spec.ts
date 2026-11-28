@@ -380,6 +380,25 @@ describe('ReportView · 关键字段渲染', () => {
     expect(w.text()).toContain('备注：透析顺利')
   })
 
+  it('长备注与长不良反应描述完整渲染，并有换行样式挂点', async () => {
+    const longNotes =
+      '本次透析中途出现低血压，已减慢血流量并补液；家属反馈夜间睡眠一般，下次复诊时请医生评估干体重。\n第二行补充说明。'
+    const longDetail = '透析过程中出现明显胸闷伴恶心，持续约二十分钟，含服硝酸甘油后逐渐缓解，结束后仍有轻度乏力'
+    const w = await mountReport(
+      defaultData({
+        session: makeSession({ id: 'session-1', notes: longNotes, status: 'completed' }),
+        reactions: [makeReaction({ id: 'ar1', type: 'other', detail: longDetail })],
+      }),
+    )
+
+    // 文本必须完整渲染（不是被截断成一段），样式挂点用于 pre-wrap / 自动换行
+    const notes = w.find('.report-notes')
+    expect(notes.exists()).toBe(true)
+    expect(notes.text()).toContain(longNotes)
+    const reactionRow = w.findAll('.kv').find((k) => k.find('.k').text() === '不良反应')
+    expect(reactionRow!.find('.v').text()).toContain(longDetail)
+  })
+
   it('中止记录显示中止时间与原因', async () => {
     const abortedAt = new Date('2024-01-10T09:30:00').getTime()
     const w = await mountReport(

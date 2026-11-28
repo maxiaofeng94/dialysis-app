@@ -1550,12 +1550,16 @@ async function removeSession() {
           v-else-if="!isReadOnly && selectedReactions.includes('other')"
           v-model="otherDetail"
           label="其他"
+          type="textarea"
+          :autosize="{ minHeight: 24 }"
           placeholder="请描述具体不良反应"
           @blur="onOtherBlur"
         />
         <van-field
           v-model="form.notes"
           label="备注"
+          type="textarea"
+          :autosize="{ minHeight: 24 }"
           placeholder="其他补充说明（可选）"
           :readonly="isReadOnly"
         />
@@ -1703,6 +1707,10 @@ async function removeSession() {
   font-size: 14px;
   color: #323233;
   padding: 6px 0;
+  /* 不良反应描述可能很长：只读展示也要完整换行，连续长串不能溢出卡片 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 /* 危险区（L3）：删除入口远离右上角的「报告」与「返回」，降低误触 */
 .danger-zone {

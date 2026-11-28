@@ -408,13 +408,30 @@ async function share() {
         <span class="k">不良反应</span>
         <span class="v">{{ reactionText }}</span>
       </div>
-      <div v-if="session?.notes" class="muted" style="margin-top: 8px">备注：{{ session.notes }}</div>
+      <div v-if="session?.notes" class="muted report-notes" style="margin-top: 8px">备注：{{ session.notes }}</div>
     </div>
     </template>
   </div>
 </template>
 
 <style scoped>
+/*
+ * 长文本也要完整换行：
+ * - 不良反应的「其他」描述会拼进 `.kv .v`，连续长串（网址/英文）不能把条目撑出卡片；
+ * - 备注是整行自由文本，保留用户换行（输入框已改成多行 textarea）。
+ */
+.kv .v {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+  text-align: right;
+}
+.report-notes {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .report-flow {
   display: flex;
   align-items: center;

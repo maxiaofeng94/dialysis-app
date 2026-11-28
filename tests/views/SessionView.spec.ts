@@ -649,7 +649,35 @@ describe('SessionView · 不良反应', () => {
 
     expect(w.findAll('.chip.active').map((c) => c.text())).toEqual(['抽筋', '其他'])
     const otherField = w.findAll('.van-field').find((f) => f.text().includes('其他'))
-    expect(otherField!.find('input').element.value).toBe('发热')
+    expect(otherField!.find('textarea').element.value).toBe('发热')
+  })
+
+  it('「其他」描述与「备注」是多行输入：长内容自动换行，不用点进去才能看全', async () => {
+    // 单行 <input> 不会换行：内容一长只能横向滚动，必须点进去拖动才看得到
+    // （用户反馈「不良反应备注内容过长，没有换行显示完整内容」）。
+    const longOther = '透析过程中出现明显胸闷伴恶心，持续约二十分钟，含服硝酸甘油后逐渐缓解，结束后仍有轻度乏力'
+    const longNotes = '本次透析中途出现低血压，已减慢血流量并补液；家属反馈夜间睡眠一般，下次复诊时请医生评估干体重。'
+    const w = await mountSession(
+      defaultData({
+        session: makeSession({ id: 'session-1', notes: longNotes }),
+        reactions: [makeReaction({ id: 'ar2', type: 'other', detail: longOther })],
+      }),
+    )
+
+    const otherField = w.findAll('.van-field').find((f) => f.text().includes('其他'))!
+    const otherControl = otherField.find('textarea')
+    expect(otherControl.exists()).toBe(true)
+    expect(otherControl.element.value).toBe(longOther)
+    // 自适应高度（Vant 的 autosize），内容多时自动撑开
+    const otherComponent = w.findAllComponents({ name: 'van-field' }).find((c) => c.text().includes('其他'))
+    expect(otherComponent?.props('autosize')).toBeTruthy()
+
+    const notesField = w.findAll('.van-field').find((f) => f.text().includes('备注'))!
+    const notesControl = notesField.find('textarea')
+    expect(notesControl.exists()).toBe(true)
+    expect(notesControl.element.value).toBe(longNotes)
+    const notesComponent = w.findAllComponents({ name: 'van-field' }).find((c) => c.text().includes('备注'))
+    expect(notesComponent?.props('autosize')).toBeTruthy()
   })
 
   it('勾选标签即整表替换，入参包含 type/detail/severity', async () => {
@@ -693,8 +721,8 @@ describe('SessionView · 不良反应', () => {
     expect(vi.mocked(repository.replaceAdverseReactions).mock.calls[0][1]).toEqual([])
 
     const otherField = w.findAll('.van-field').find((f) => f.text().includes('其他'))!
-    await otherField.find('input').setValue('皮肤瘙痒')
-    await otherField.find('input').trigger('blur')
+    await otherField.find('textarea').setValue('皮肤瘙痒')
+    await otherField.find('textarea').trigger('blur')
     await flushPromises()
 
     const lastList = vi.mocked(repository.replaceAdverseReactions).mock.calls.at(-1)![1]
@@ -1408,7 +1436,8 @@ describe('SessionView · H4 只读角色看不到编辑入口', () => {
 
     expect(weightInputs(w).every((i) => i.element.readOnly)).toBe(true)
     expect(fieldInput(w, '透析日期').element.readOnly).toBe(true)
-    expect(fieldInput(w, '备注').element.readOnly).toBe(true)
+    // 备注已改成多行 textarea（长内容换行完整显示），只读时同样不可编辑
+    expect(fieldInput(w, '备注', 'textarea').element.readOnly).toBe(true)
 
     await w.findAll('.chip').find((c) => c.text() === '抽筋')!.trigger('click')
     await flushPromises()
