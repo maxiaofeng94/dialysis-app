@@ -95,29 +95,39 @@ jobs:
           set -euo pipefail
           api="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT}"
           auth="Authorization: Bearer ${CF_TOKEN}"
+          # GitHub 注解只保留第一行：多行 JSON 会被截成「{」，所以失败信息必须先压成一行
+          one_line() { printf '%s' "$1" | tr '\n' ' ' | head -c 800; }
 
           # ① cron：以 wrangler.toml 为唯一事实来源。
           #    解析走 ops/keepalive/scripts/crons.mjs（有用例），不再用只认单一形态的单行 sed ——
           #    多 cron / 空格 / 注释 / BOM 都会让 sed 版本假红（评审 M2）。
           crons=$(node ops/keepalive/scripts/crons.mjs ops/keepalive/wrangler.toml)
 
-          schedules=$(curl -sS -H "$auth" "${api}/workers/scripts/${WORKER_NAME}/schedules")
-          if ! printf '%s' "$schedules" | grep -q '"success":true'; then
-            echo "::error::读不到 cron 列表（token 权限不足或接口变动）：$(printf '%s' "$schedules" | head -c 300)"
+          sched_code=$(curl -sS -o /tmp/schedules.json -w '%{http_code}' \
+            -H "$auth" "${api}/workers/scripts/${WORKER_NAME}/schedules" || echo 000)
+          schedules=$(cat /tmp/schedules.json 2>/dev/null || true)
+          echo "GET /workers/scripts/${WORKER_NAME}/schedules → HTTP ${sched_code}"
+          # 用 jq 判 JSON，不比字符串：Cloudflare 这个接口会**多行美化输出**，
+          # `grep '"success":true'` 在多行时永远匹配不到（本轮就是这样红的）
+          if ! printf '%s' "$schedules" | jq -e '.success == true' >/dev/null 2>&1; then
+            echo "::error::读不到 cron 列表（HTTP ${sched_code}）：$(one_line "$schedules")"
             exit 1
           fi
+          remote_crons=$(printf '%s' "$schedules" | jq -r '.result.schedules[]?.cron // empty')
+          echo "Cloudflare 侧 cron：$(one_line "$remote_crons")"
+
           if [ -z "$crons" ]; then
             # crons = [] 是「停用」的合法写法：这时 Cloudflare 侧必须没有 cron
-            if printf '%s' "$schedules" | grep -q '"cron"'; then
-              echo "::error::wrangler.toml 的 crons 是空数组（意图停用），但 Cloudflare 侧仍有 cron：$(printf '%s' "$schedules" | head -c 300)"
+            if [ -n "$remote_crons" ]; then
+              echo "::error::wrangler.toml 的 crons 是空数组（意图停用），但 Cloudflare 侧仍有 cron：$(one_line "$remote_crons")"
               exit 1
             fi
             echo "✅ 已按配置停用（Cloudflare 侧没有 cron）"
           else
             while IFS= read -r c; do
               [ -n "$c" ] || continue
-              if ! printf '%s' "$schedules" | grep -qF "$c"; then
-                echo "::error::cron 未注册：${c}（Cloudflare 返回：$(printf '%s' "$schedules" | head -c 300)）"
+              if ! printf '%s\n' "$remote_crons" | grep -qxF "$c"; then
+                echo "::error::cron 未注册：${c}（Cloudflare 侧：$(one_line "$remote_crons")）"
                 exit 1
               fi
               echo "✅ cron 已注册：${c}"
@@ -143,7 +153,7 @@ jobs:
           head -c 900 "$tmp"
           echo
           if [ "$code" != "200" ]; then
-            echo "::error::/ping 返回 ${code}（期望 200），保活链路没打通"
+            echo "::error::/ping 返回 ${code}（期望 200）：$(one_line "$(cat "$tmp" 2>/dev/null || true)")"
             exit 1
           fi
           #    用 `^{"ok":true` 而不是裸 `"ok":true`：目标级字段里也有 ok:true，
