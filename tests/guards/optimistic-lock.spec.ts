@@ -152,12 +152,16 @@ describe('乐观锁覆盖守卫', () => {
     expect(calls.length).toBe(1)
     expect(calls[0], `saveSession(${calls[0]}) 没有带乐观锁版本号`).toMatch(/expected|knownUpdatedAtIso|override/)
     // 版本号必须来自「执行时的最新已知版本」（override 才允许不带条件）
-    expect(clean).toMatch(/const expected = override \? null : knownUpdatedAtIso/)
+    expect(clean).toMatch(/const expected\s*=\s*override\s*\?\s*null\s*:\s*knownUpdatedAtIso/)
 
-    // ② 三个整行写入口必须各自把任务塞进同一个串行队列 —— 不能只写一行注释/定义糊弄过去
+    // ② 三个整行写入口必须各自把任务塞进同一个串行队列 —— 不能只写一行注释/定义糊弄过去；
+    //    也不能在入口里直接 `await saveRow(...)`（那等于绕过了队列，两个请求会带同一旧版本号）
     for (const fn of ['persistSession', 'persistStatus', 'confirmAbort']) {
       const body = bodyOf(clean, fn)
       expect(body, `${fn} 没有走 enqueueSessionWrite（并发写会带同一个旧版本号）`).toMatch(/enqueueSessionWrite\(/)
+      expect(body, `${fn} 直接调了 saveRow（绕过串行队列）`).not.toMatch(/await saveRow\(/)
+      expect([...body.matchAll(/\bsaveRow\(/g)].length, `${fn} 的 saveRow 调用点不唯一`).toBe(1)
+      expect(body, `${fn} 的 saveRow 不在队列任务里（缺少 return saveRow）`).toMatch(/return saveRow\(/)
     }
 
     // ③ 原始 saveSession 只允许出现在 saveRow 体内；其它写路径必须经 saveRow（否则会绕过队列）
@@ -178,8 +182,8 @@ describe('乐观锁覆盖守卫', () => {
    */
   it('失败自愈比对的是「发送时的内容快照」，不是可变的当前对象', () => {
     const clean = stripComments(read('src/views/SessionView.vue'))
-    expect(clean).toMatch(/writtenContent\(latest\) !== sentContent/)
-    expect(clean).toMatch(/adoptRemoteWriteIfMine\(expected, sentSnapshot, sentContent\)/)
+    expect(clean).toMatch(/writtenContent\(latest\)\s*!==\s*sentContent/)
+    expect(clean).toMatch(/adoptRemoteWriteIfMine\(expected,\s*sentSnapshot,\s*sentContent\)/)
   })
 
   /**

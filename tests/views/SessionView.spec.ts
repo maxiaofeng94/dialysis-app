@@ -21,7 +21,7 @@ import SessionView from '../../src/views/SessionView.vue'
 import { repository } from '../../src/repo'
 import { cacheVersion } from '../../src/lib/cloudCache'
 import { isLoggedIn } from '../../src/stores/auth' // 已被上面的 vi.mock 替换为受控 ref
-import { dateStr } from '../../src/utils/format'
+import { dateStr, formatDateTimeCN } from '../../src/utils/format'
 import {
   makePatient,
   makeDryWeight,
@@ -200,6 +200,18 @@ function popupByText(w: VueWrapper, text: string): DOMWrapper<Node> {
   const popup = w.findAll('.van-popup').find((p) => p.text().includes(text))
   if (!popup) throw new Error(`未找到包含「${text}」的弹窗`)
   return popup as DOMWrapper<Node>
+}
+
+/**
+ * 弹窗是否处于打开状态：读组件 `show` prop，**不要用 `isVisible()`**。
+ *
+ * jsdom 里 wrapper 没有挂到 document，`isVisible()` 对未连接元素读不到内联 `display:none`，
+ * 只要元素还在组件树里就恒为 true —— 用它断言「弹窗保持打开」等于恒真（测试评审实测）。
+ */
+function popupShow(w: VueWrapper, text: string): boolean {
+  const popup = w.findAllComponents({ name: 'van-popup' }).find((p) => p.text().includes(text))
+  if (!popup) throw new Error(`未找到包含「${text}」的弹窗组件`)
+  return Boolean(popup.props('show'))
 }
 
 /** 三个体重/脱水量输入框（上机前 / 下机后 / 医生设定脱水量） */
@@ -1171,6 +1183,7 @@ describe('SessionView · 乐观锁（多人同时编辑同一条记录）', () =
     // 两次 fresh 读：① 弹框前读云端最新版本（用于显示最后修改时间）② 用户选「重新加载」后 load
     const freshCalls = vi.mocked(repository.getSession).mock.calls.filter((c) => c[1]?.fresh)
     expect(freshCalls.length).toBe(2)
+    expect(freshCalls.every((c) => c[0] === 'session-1')).toBe(true)
     vi.useRealTimers()
   })
 
@@ -2538,6 +2551,8 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     expect(repository.saveSession).toHaveBeenCalledTimes(2)
     // 第二次必须带第一次返回的新版本，而不是发起时捕获的 V0
     expect(vi.mocked(repository.saveSession).mock.calls[1][1]).toBe(V1)
+    // 两次调用时真正发出去的 payload 都要正确（防止「save 之后再同步表单」类错误实现骗绿）
+    expect(payloads[0].operator).toBe('甲')
     expect(payloads[1].operator).toBe('乙')
     expect(mocks.showConfirmDialog).not.toHaveBeenCalled()
     vi.useRealTimers()
@@ -2657,6 +2672,8 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     await fieldInput(w, '记录人').setValue('甲')
     await vi.advanceTimersByTimeAsync(400) // R1 在飞
 
+    // R1 在飞时又填了下机后体重：中止写的 payload 必须带上它（R1 发出时还没有这个值）
+    await weightInputs(w)[1].setValue('77')
     await buttonByText(w.find('.status-actions'), '中止透析').trigger('click')
     await flushPromises()
     const popup = popupByText(w, '常用原因（可多选）')
@@ -2669,6 +2686,9 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     expect(repository.saveSession).toHaveBeenCalledTimes(2)
     expect(vi.mocked(repository.saveSession).mock.calls[1][1]).toBe(V1)
     expect(payloads[1].status).toBe('aborted')
+    // 中止写必须带上调用时最新表单（记录人 + 刚填的体重）—— 防「save 之后再同步」骗绿
+    expect(payloads[1].operator).toBe('甲')
+    expect(payloads[1].postWeightMeasured).toBe(77)
     vi.useRealTimers()
   })
 
@@ -2852,6 +2872,8 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     expect(opts.title).toBe('这条记录已被更新')
     expect(opts.message).toContain('云端最后修改')
     expect(opts.message).toContain('最后修改人：张三')
+    // 时间必须真的按记录 updatedAt 格式化出来（不是随便写个占位）
+    expect(opts.message).toContain(formatDateTimeCN(new Date('2024-01-10T10:00:00').getTime()))
     vi.useRealTimers()
   })
 
@@ -2911,7 +2933,9 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
 
   it('卸载时排队中的状态写被作废：不能谎报「已标记完成」', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
     vi.mocked(repository.saveSession).mockClear()
     const first = deferred<string | null>()
     vi.mocked(repository.saveSession).mockReturnValueOnce(first.promise).mockResolvedValue(V1)
@@ -2920,12 +2944,215 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     await vi.advanceTimersByTimeAsync(400) // R1 在飞
     await buttonByText(w.find('.status-actions'), '标记完成').trigger('click') // 状态任务排队
     await flushPromises()
+    // 反向断言：必须真的进入「标记完成」流程（而不是被「请先填写下机后体重」分支挡住）
+    expect(mocks.showConfirmDialog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('请先填写下机后体重') }),
+    )
     w.unmount()
     wrapper = null
     first.resolve(V1)
     await flushPromises()
 
     expect(repository.saveSession).toHaveBeenCalledTimes(1)
+    expect(mocks.showToast).not.toHaveBeenCalledWith('已标记完成')
+    vi.useRealTimers()
+  })
+
+  it('卸载时排队中的中止写被作废：不能谎报「已标记中止」', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    vi.mocked(repository.saveSession).mockReturnValueOnce(first.promise).mockResolvedValue(V1)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 在飞
+    await buttonByText(w.find('.status-actions'), '中止透析').trigger('click')
+    await flushPromises()
+    const popup = popupByText(w, '常用原因（可多选）')
+    await buttonByText(popup, '确认中止').trigger('click')
+    await flushPromises() // 中止任务排在 R1 之后
+    w.unmount()
+    wrapper = null
+    first.resolve(V1)
+    await flushPromises()
+
+    expect(repository.saveSession).toHaveBeenCalledTimes(1)
+    expect(mocks.showToast).not.toHaveBeenCalledWith('已标记中止')
+    vi.useRealTimers()
+  })
+
+  it('卸载后才返回的保存失败：不再弹「保存失败」打扰用户', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    vi.mocked(repository.saveSession).mockReturnValueOnce(first.promise)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 在飞
+    w.unmount()
+    wrapper = null
+    first.reject(new Error('offline'))
+    await flushPromises()
+
+    expect(mocks.showToast).not.toHaveBeenCalledWith('保存失败，请检查网络后重试')
+    vi.useRealTimers()
+  })
+
+  it('「重新加载」失败时，在飞的状态写作废后必须回滚乐观 UI', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    const second = deferred<string | null>()
+    vi.mocked(repository.saveSession)
+      .mockImplementationOnce(async () => first.promise) // R1 表单保存
+      .mockImplementationOnce(async () => second.promise) // R2 状态写（在飞）
+      .mockResolvedValue(V1)
+    let freshCount = 0
+    vi.mocked(repository.getSession).mockImplementation(async (_id, opts) => {
+      if (!opts?.fresh) return makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 })
+      freshCount += 1
+      if (freshCount === 1) {
+        return makeSession({ id: 'session-1', notes: '另一端的', postWeightMeasured: 77, updatedAtIso: V1 })
+      }
+      throw new Error('offline') // 用户选「重新加载」时断网 → load 失败，session.value 不会被替换
+    })
+    mocks.showConfirmDialog.mockResolvedValueOnce(undefined) // 冲突框点「重新加载」
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 在飞
+    await buttonByText(w.find('.status-actions'), '标记完成').trigger('click') // 状态任务排队
+    await flushPromises()
+
+    first.reject(Object.assign(new Error('冲突'), { name: 'ConflictError' }))
+    await flushPromises()
+    expect(w.find('.load-error').exists()).toBe(true) // 重新加载确实失败了
+
+    // 状态写这时才返回失败：任务代次已过期（load 已 bump epoch），必须回滚乐观 UI
+    second.reject(new Error('offline'))
+    await flushPromises()
+    expect(w.find('.status-badge').text()).toBe('进行中')
+    expect(mocks.showToast).not.toHaveBeenCalledWith('已标记完成')
+    vi.useRealTimers()
+  })
+
+  it('「重新加载」失败时，在飞的中止写作废后回滚状态且弹窗保持打开', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    const second = deferred<string | null>()
+    vi.mocked(repository.saveSession)
+      .mockImplementationOnce(async () => first.promise)
+      .mockImplementationOnce(async () => second.promise)
+      .mockResolvedValue(V1)
+    let freshCount = 0
+    vi.mocked(repository.getSession).mockImplementation(async (_id, opts) => {
+      if (!opts?.fresh) return makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 })
+      freshCount += 1
+      if (freshCount === 1) {
+        return makeSession({ id: 'session-1', notes: '另一端的', postWeightMeasured: 77, updatedAtIso: V1 })
+      }
+      throw new Error('offline')
+    })
+    mocks.showConfirmDialog.mockResolvedValueOnce(undefined)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 在飞
+    await buttonByText(w.find('.status-actions'), '中止透析').trigger('click')
+    await flushPromises()
+    const popup = popupByText(w, '常用原因（可多选）')
+    await buttonByText(popup, '确认中止').trigger('click')
+    await flushPromises()
+
+    first.reject(Object.assign(new Error('冲突'), { name: 'ConflictError' }))
+    await flushPromises()
+    expect(w.find('.load-error').exists()).toBe(true)
+
+    second.reject(new Error('offline'))
+    await flushPromises()
+    expect(w.find('.status-badge').text()).toBe('进行中')
+    expect(popupShow(w, '常用原因（可多选）')).toBe(true) // 重新加载失败：弹窗留着可重试
+    expect(mocks.showToast).not.toHaveBeenCalledWith('已标记中止')
+    vi.useRealTimers()
+  })
+
+  it('「重新加载」成功时，在飞的中止写作废后关闭弹窗（旧表单不叠在新数据上）', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(
+      defaultData({ session: makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 }) }),
+    )
+    vi.mocked(repository.saveSession).mockClear()
+    const first = deferred<string | null>()
+    const second = deferred<string | null>()
+    vi.mocked(repository.saveSession)
+      .mockImplementationOnce(async () => first.promise)
+      .mockImplementationOnce(async () => second.promise)
+      .mockResolvedValue(V1)
+    vi.mocked(repository.getSession).mockImplementation(async (_id, opts) => {
+      if (!opts?.fresh) return makeSession({ id: 'session-1', postWeightMeasured: 77, updatedAtIso: V0 })
+      return makeSession({
+        id: 'session-1',
+        postWeightMeasured: 77,
+        notes: '另一端的',
+        updatedAtIso: V1,
+        updatedAt: new Date('2024-01-10T10:00:00').getTime(),
+      })
+    })
+    mocks.showConfirmDialog.mockResolvedValueOnce(undefined)
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400) // R1 在飞
+    await buttonByText(w.find('.status-actions'), '中止透析').trigger('click')
+    await flushPromises()
+    const popup = popupByText(w, '常用原因（可多选）')
+    await buttonByText(popup, '确认中止').trigger('click')
+    await flushPromises()
+
+    first.reject(Object.assign(new Error('冲突'), { name: 'ConflictError' }))
+    await flushPromises()
+    expect(w.find('.load-error').exists()).toBe(false) // 重新加载成功，session 已换成新对象
+
+    second.reject(new Error('offline'))
+    await flushPromises()
+    expect(popupShow(w, '常用原因（可多选）')).toBe(false)
+    expect(mocks.showToast).not.toHaveBeenCalledWith('已标记中止')
+    vi.useRealTimers()
+  })
+
+  it('覆盖保存（不带版本）遇到网络失败：读回确认不成立，必须报失败而不是静默成功', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    const calls: (string | null)[] = []
+    vi.mocked(repository.saveSession).mockClear()
+    vi.mocked(repository.saveSession)
+      .mockRejectedValueOnce(Object.assign(new Error('冲突'), { name: 'ConflictError' }))
+      .mockImplementationOnce(async (_s, expected) => {
+        calls.push(expected ?? null)
+        throw new Error('offline')
+      })
+    // 读回：内容与当前一致且版本前进 —— 但 override 没有 expected，绝不能被「认领成本次写入」
+    vi.mocked(repository.getSession).mockImplementation(async (_id, opts) =>
+      opts?.fresh
+        ? makeSession({ id: 'session-1', notes: null, updatedAtIso: V1, updatedAt: 1_700_000_500_000 })
+        : makeSession({ id: 'session-1', updatedAtIso: V0 }),
+    )
+    mocks.showConfirmDialog.mockRejectedValueOnce(new Error('cancel')) // 冲突框点「覆盖保存」
+
+    await fieldInput(w, '记录人').setValue('甲')
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+
+    expect(calls).toEqual([null]) // 覆盖保存确实是不带版本条件
+    expect(mocks.showToast).toHaveBeenCalledWith('保存失败，请检查网络后重试')
     expect(mocks.showToast).not.toHaveBeenCalledWith('已标记完成')
     vi.useRealTimers()
   })
@@ -2964,7 +3191,9 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
 
     expect(repository.saveSession).not.toHaveBeenCalled()
     expect(mocks.showToast).toHaveBeenCalledWith(expect.stringContaining('医生设定脱水量'))
-    expect(popup.isVisible()).toBe(true)
+    // ⚠️ 用组件 prop 断言，`isVisible()` 在 jsdom（wrapper 未挂 document）里恒真
+    expect(popupShow(w, '常用原因（可多选）')).toBe(true)
+    expect(w.find('.status-badge').text()).toBe('进行中')
     vi.useRealTimers()
   })
 
@@ -2975,15 +3204,38 @@ describe('SessionView · 单人编辑不应误报乐观锁冲突（并发写队�
     )
     vi.mocked(repository.saveSession).mockClear()
 
+    const tip = '医生设定脱水量需在 0~10000ml 之间（未保存）'
     await weightInputs(w)[2].setValue('999999')
     await buttonByText(w.find('.status-actions'), '标记完成').trigger('click')
     await flushPromises()
+    expect(mocks.showToast.mock.calls.filter((c) => c[0] === tip).length).toBe(1)
+
     await buttonByText(w.find('.status-actions'), '标记完成').trigger('click')
     await flushPromises()
-
-    const tip = '医生设定脱水量需在 0~10000ml 之间（未保存）'
     expect(mocks.showToast.mock.calls.filter((c) => c[0] === tip).length).toBe(2)
     expect(repository.saveSession).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
+  it('越界时连续点两次「确认中止」：每次都要有提示，弹窗保持打开', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountSession(defaultData({ session: makeSession({ id: 'session-1', updatedAtIso: V0 }) }))
+    vi.mocked(repository.saveSession).mockClear()
+
+    const tip = '医生设定脱水量需在 0~10000ml 之间（未保存）'
+    await weightInputs(w)[2].setValue('999999')
+    await buttonByText(w.find('.status-actions'), '中止透析').trigger('click')
+    await flushPromises()
+    const popup = popupByText(w, '常用原因（可多选）')
+    await buttonByText(popup, '确认中止').trigger('click')
+    await flushPromises()
+    expect(mocks.showToast.mock.calls.filter((c) => c[0] === tip).length).toBe(1)
+
+    await buttonByText(popup, '确认中止').trigger('click')
+    await flushPromises()
+    expect(mocks.showToast.mock.calls.filter((c) => c[0] === tip).length).toBe(2)
+    expect(repository.saveSession).not.toHaveBeenCalled()
+    expect(popupShow(w, '常用原因（可多选）')).toBe(true)
     vi.useRealTimers()
   })
 })

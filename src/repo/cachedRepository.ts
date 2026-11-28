@@ -308,13 +308,15 @@ export const cachedCloudRepository: Repository = {
       return latest ?? undefined
     }
     const v = await cacheFirst<DialysisSession | null>(K.session(id), async () => {
-      // 刷新任务开始时记下序号：期间若发生过保存 / fresh 重新加载，这次结果就是旧的
+      // 刷新任务开始时记下序号：期间若发生过保存 / fresh 重新加载 / 删除，这次结果就是旧的
       const seqAtStart = cacheWriteSeqOf(id)
       const remote = (await cloudRepository.getSession(id)) ?? null
       if (cacheWriteSeqOf(id) !== seqAtStart) {
-        // 结果已过时：把**当前缓存**（保存后的最新内容）交回去，别拿它覆盖缓存
+        // 结果已过时：改读**当前缓存**（保存后的最新内容 / 删除后的空），别拿它覆盖缓存。
+        // ⚠️ 缓存 key 不存在（记录刚被删除）时返回 null，绝不能把「删除前读到的旧快照」写回去 ——
+        // 否则已删除的记录会在缓存里复活，用户还能通过返回栈短暂看到它。
         const cached = await cacheGet<DialysisSession | null>(K.session(id))
-        if (cached) return cached.value
+        return cached ? cached.value : null
       }
       return remote
     })
@@ -322,16 +324,19 @@ export const cachedCloudRepository: Repository = {
   },
   async saveSession(session, expectedUpdatedAt) {
     const iso = await cloudRepository.saveSession(session, expectedUpdatedAt)
+    // 序号 +1 紧跟在写成功之后、cacheSet 之前：任何「在本次保存之前发出」的后台刷新
+    // 回来时都会发现序号变了，不会把旧快照写回缓存（窗口缩到一次同步赋值）。
+    bumpCacheWriteSeq(session.id)
     // 保存成功后必须把**新版本号**写回对象与缓存：页面下一次自动保存（防抖 400ms）
     // 如果还拿旧版本去比，会立刻「自己跟自己冲突」，用户莫名其妙被问「记录已被他人修改」。
     if (iso) session.updatedAtIso = iso
     await cacheSet(K.session(session.id), session)
-    // 序号 +1：任何「在本次保存之前发出」的后台刷新回来时都会发现序号变了，不能写回旧快照
-    bumpCacheWriteSeq(session.id)
     await upsertInto(K.sessions(session.patientId), session, byDateDesc)
     return iso
   },
   async deleteSession(id) {
+    // ⚠️ 只递增、不要从 map 里删掉：删除后若删掉条目，序号会回到 0 与「删除前发出的刷新」
+    // 捕获的 seq（也可能是 0）相同，旧刷新就会被误判成「期间没发生写入」而把已删记录写回复活。
     bumpCacheWriteSeq(id)
     await cloudRepository.deleteSession(id)
     await cacheDelete([K.session(id), K.bps(id), K.bgs(id), K.bfs(id), K.ars(id)])

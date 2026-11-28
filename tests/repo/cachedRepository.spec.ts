@@ -1220,4 +1220,80 @@ describe('cachedRepository · 详情页乐观锁：缓存不能被旧快照覆�
     expect(cached?.value.updatedAtIso).toBe('V6')
     expect(cached?.value.notes).toBe('新值6')
   })
+
+  it('刷新在途时删除记录：旧刷新回来不能把已删记录写回缓存', async () => {
+    const v0 = makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 1000, notes: '旧值' })
+    await putRawCache('session:s1', v0, 0)
+
+    let releaseRefresh!: (value: ReturnType<typeof makeSession>) => void
+    const refresh = new Promise<ReturnType<typeof makeSession>>((resolve) => {
+      releaseRefresh = resolve
+    })
+    cloud.getSession.mockReturnValueOnce(refresh)
+    const versionBefore = cacheVersion.value
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧值') // 触发后台刷新
+    cloud.deleteSession.mockResolvedValue(undefined)
+    await cachedCloudRepository.deleteSession('s1')
+
+    // 删除后旧刷新才回来：缓存 key 已不存在，绝不能把删除前的旧快照写回去（记录「复活」）
+    releaseRefresh(v0)
+    await vi.waitFor(() => expect(cacheVersion.value).toBeGreaterThan(versionBefore))
+
+    // 缓存里只能是「记录不存在」（null 行或没有行），不能是删除前的旧快照
+    const cachedAfterDelete = await cacheGet<{ id: string } | null>('session:s1')
+    expect(cachedAfterDelete?.value ?? null).toBeNull()
+    expect(await cachedCloudRepository.getSession('s1')).toBeUndefined()
+  })
+
+  it('保存失败不推进刷新序号：保存前发出的刷新若返回服务端最新值，仍应写回缓存', async () => {
+    const v0 = makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 1000, notes: '旧值' })
+    await putRawCache('session:s1', v0, 0)
+
+    let releaseRefresh!: (value: ReturnType<typeof makeSession>) => void
+    const refresh = new Promise<ReturnType<typeof makeSession>>((resolve) => {
+      releaseRefresh = resolve
+    })
+    cloud.getSession.mockReturnValueOnce(refresh)
+    const versionBefore = cacheVersion.value
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧值') // 后台刷新在飞
+
+    cloud.saveSession.mockRejectedValueOnce(new Error('offline'))
+    await expect(
+      cachedCloudRepository.saveSession(
+        makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 2000, notes: '本地新值' }),
+        'V0',
+      ),
+    ).rejects.toThrow('offline')
+
+    // 本次保存失败（服务端没被本机改），刷新的结果 V1 仍是最新 → 必须允许写回
+    releaseRefresh(makeSession({ id: 's1', updatedAtIso: 'V1', updatedAt: 2000, notes: '服务端最新' }))
+    await vi.waitFor(() => expect(cacheVersion.value).toBeGreaterThan(versionBefore))
+    expect((await cacheGet<{ updatedAtIso?: string | null }>('session:s1'))?.value.updatedAtIso).toBe('V1')
+  })
+
+  it('fresh 读会推进刷新序号：之前发出的旧刷新不能覆盖 fresh 结果', async () => {
+    const v0 = makeSession({ id: 's1', updatedAtIso: 'V0', updatedAt: 1000, notes: '旧值' })
+    await putRawCache('session:s1', v0, 0)
+
+    let releaseRefresh!: (value: ReturnType<typeof makeSession>) => void
+    const refresh = new Promise<ReturnType<typeof makeSession>>((resolve) => {
+      releaseRefresh = resolve
+    })
+    cloud.getSession.mockReturnValueOnce(refresh) // 旧刷新：在 fresh 读之前发出
+    const versionBefore = cacheVersion.value
+
+    expect((await cachedCloudRepository.getSession('s1'))?.notes).toBe('旧值') // 触发旧刷新
+    cloud.getSession.mockResolvedValueOnce(
+      makeSession({ id: 's1', updatedAtIso: 'V2', updatedAt: 3000, notes: 'fresh最新' }),
+    )
+    const fresh = await cachedCloudRepository.getSession('s1', { fresh: true })
+    expect(fresh?.notes).toBe('fresh最新')
+
+    // 旧刷新晚到：fresh 读已推进序号，它不能把缓存盖回 V0
+    releaseRefresh(v0)
+    await vi.waitFor(() => expect(cacheVersion.value).toBeGreaterThan(versionBefore))
+    expect((await cacheGet<{ notes?: string | null }>('session:s1'))?.value.notes).toBe('fresh最新')
+  })
 })

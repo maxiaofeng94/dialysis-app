@@ -816,12 +816,16 @@ async function persistStatus(status: DialysisSession['status'], tip: string) {
   }
   if (result.ok) {
     // stale：页面已重新加载/卸载，这次状态根本没写进去，不能谎报「已标记完成」
-    if (!result.stale) showToast(tip)
+    if (!result.stale) {
+      showToast(tip)
+      return
+    }
+    // 任务作废（页面已重新加载/卸载）：没写库。若那次「重新加载」自己失败了
+    // （session.value 仍是同一对象），必须回滚乐观 UI，页面不能停在云端并不存在的状态。
+    if (session.value === s) rollbackStatusFields(s, prev)
     return
   }
-  // 写失败（含「任务作废」）都要先回滚乐观 UI：页面不能显示云端并不存在的状态。
-  // ⚠️ 回滚必须放在 stale 提前返回**之前**：若那次「重新加载」自己也失败了，
-  // `session.value` 仍是同一个对象，不回滚就会一直显示「已完成」而库里没有。
+  // 写失败：先回滚乐观 UI（含「任务作废后被作废」的兜底，见上）
   if (session.value === s) rollbackStatusFields(s, prev)
   if (unmounted) return
   // 任务执行时页面已被重新加载（用户选了「重新加载」）：以加载到的内容为准，不再打扰
@@ -982,7 +986,12 @@ async function confirmAbort() {
     if (!result.stale) {
       showAbort.value = false
       showToast('已标记中止')
+      return
     }
+    // 任务作废：若「重新加载」自己失败（仍是同一对象）→ 回滚并保留弹窗；
+    // 若已加载到新数据 → 关掉弹窗（旧的中止表单叠在新数据上没有意义）
+    if (session.value === s) rollbackStatusFields(s, prev)
+    else showAbort.value = false
     return
   }
   if (unmounted) return
